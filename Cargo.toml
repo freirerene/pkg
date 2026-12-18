@@ -1,0 +1,22 @@
+[package]
+name = "pkg"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Install packages straight from git repositories"
+
+[dependencies]
+anyhow = "1.0.105"
+bzip2 = "0.6.1"
+clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
+indicatif = "0.18.6"
+liblzma = { version = "0.4.9", features = ["static"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tar = "0.4.47"
+tempfile = "3.27.0"
+ureq = { version = "3.6.0", features = ["json"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zstd = "0.14.5"
