@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use anyhow::{Result, bail};
 
 use crate::{
-    github::{Asset, Release},
+    forge::{Asset, Release},
     platform::{Arch, Libc, Os, Platform, classify, is_version_token, tokenize},
 };
 

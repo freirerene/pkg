@@ -2,13 +2,22 @@
 //!
 //! Two sources are combined, because neither is complete: the advisories that projects publish
 //! in their own GitHub repository, and OSV (osv.dev), which tracks CVEs by repository and tag.
+//! OSV also knows about the libraries that a program is built from.
 
-use std::{cmp::Reverse, collections::BTreeSet};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    env::consts,
+    thread,
+};
 
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::{
-    github::Client,
+    forge::Client,
+    lockfile::Dependency,
+    spec::{Host, Origin},
     version::{Version, in_range},
 };
 
@@ -51,6 +60,8 @@ pub struct Vulnerability {
     summary: String,
     fixed_in: Option<String>,
     url: String,
+    /// The dependency that has it, if it is not the program itself.
+    dependency: Option<String>,
 }
 
 impl Vulnerability {
@@ -75,6 +86,10 @@ pub struct Report {
     /// not mean much.
     failures: Vec<String>,
     advisories_url: String,
+    /// Whether this is a project that the sources could know by name.
+    is_public: bool,
+    /// How many dependencies were looked up.
+    dependencies: usize,
 }
 
 impl Report {
@@ -91,9 +106,10 @@ impl Report {
         }
     }
 
-    /// The vulnerabilities in this report that are not in the other one.
-    pub fn not_in<'a>(&'a self, other: &Report) -> Vec<&'a Vulnerability> {
-        self.found.iter().filter(|v| !other.found.iter().any(|o| o.is_same(v))).collect()
+    /// The vulnerabilities in this report that are in none of the others.
+    pub fn not_in<'a>(&'a self, others: &[&Report]) -> Vec<&'a Vulnerability> {
+        let is_known = |v: &Vulnerability| others.iter().any(|o| o.found.iter().any(|f| f.is_same(v)));
+        self.found.iter().filter(|v| !is_known(v)).collect()
     }
 
     /// Prints what the user should know about the package called `name`.
@@ -107,7 +123,12 @@ impl Report {
         }
         if self.found.is_empty() {
             if self.failures.is_empty() && self.unclear.is_empty() {
-                println!("{name}: no known vulnerabilities");
+                let scope = if self.is_public { "" } else { " (looked up by commit only)" };
+                let dependencies = match self.dependencies {
+                    0 => String::new(),
+                    n => format!(", nor in {}", count(n, "dependency", "dependencies")),
+                };
+                println!("{name}: no known vulnerabilities{scope}{dependencies}");
             }
             return;
         }
@@ -121,7 +142,8 @@ pub fn print_list<'a>(vulnerabilities: impl ExactSizeIterator<Item = &'a Vulnera
     let more = vulnerabilities.len().saturating_sub(SHOWN);
     for v in vulnerabilities.take(SHOWN) {
         let fixed = v.fixed_in.as_ref().map_or_else(|| "no fix known".into(), |f| format!("fixed in {f}"));
-        println!("  {:<8}  {}  {} ({fixed})", v.severity.label(), v.id(), v.summary);
+        let place = v.dependency.as_ref().map_or_else(String::new, |d| format!("in {d}, "));
+        println!("  {:<8}  {}  {} ({place}{fixed})", v.severity.label(), v.id(), v.summary);
         println!("            {}", v.url);
     }
     if more > 0 {
@@ -144,26 +166,49 @@ fn clean(text: &str) -> String {
     }
 }
 
+/// The state of a project to check.
+#[derive(Debug, Clone, Copy)]
+pub enum Revision<'a> {
+    Release {
+        tag: &'a str,
+    },
+    Commit {
+        commit: &'a str,
+        /// The closest tag at or before it.
+        tag: Option<&'a str>,
+        /// What it gets built from, as far as known.
+        dependencies: &'a [Dependency],
+    },
+}
+
 /// Everything needed to check any version of one repository.
 pub struct Checker<'a> {
     client: &'a Client,
-    owner: &'a str,
-    repo: &'a str,
+    project_url: Option<String>,
     advisories: Result<Vec<Advisory>, String>,
 }
 
 impl<'a> Checker<'a> {
-    pub fn new(client: &'a Client, owner: &'a str, repo: &'a str) -> Self {
-        let advisories = client.advisories(owner, repo).map_err(|e| format!("GitHub advisories: {e:#}"));
-        Checker { client, owner, repo, advisories }
+    pub fn new(client: &'a Client, origin: &Origin) -> Self {
+        let advisories = match origin {
+            Origin::Forge { host: Host::GitHub, path } => {
+                client.github_advisories(path).map_err(|e| format!("GitHub advisories: {e:#}"))
+            }
+            _ => Ok(Vec::new()), // Other sites have nothing of the kind.
+        };
+        Checker { client, project_url: origin.web_url(), advisories }
     }
 
-    pub fn check(&self, tag: &str) -> Report {
-        let mut report = Report {
-            advisories_url: format!("https://github.com/{}/{}/security/advisories", self.owner, self.repo),
-            ..Report::default()
+    pub fn check(&self, revision: Revision) -> Report {
+        let mut report = Report { is_public: self.project_url.is_some(), ..Report::default() };
+        if let Some(url) = &self.project_url {
+            report.advisories_url = format!("{url}/security/advisories");
+        }
+        let tag = match revision {
+            Revision::Release { tag } => Some(tag),
+            Revision::Commit { tag, .. } => tag,
         };
-        let version = Version::from_tag(tag);
+        let version = tag.and_then(Version::from_tag);
         match &self.advisories {
             Ok(advisories) => {
                 for advisory in advisories.iter().filter(|a| a.withdrawn_at.is_none()) {
@@ -176,15 +221,18 @@ impl<'a> Checker<'a> {
             }
             Err(error) => report.failures.push(error.clone()),
         }
-        match self.client.osv(self.owner, self.repo, tag) {
-            Ok(records) => {
-                for record in records.iter().filter(|r| r.withdrawn.is_none()) {
-                    if let Some(fixed_in) = record.affects(self.owner, self.repo, tag, version.as_ref()) {
-                        report.add(record.to_vulnerability(fixed_in));
-                    }
-                }
-            }
+        match self.ask_osv(revision, version.as_ref()) {
+            Ok(found) => found.into_iter().for_each(|v| report.add(v)),
             Err(error) => report.failures.push(format!("OSV: {error:#}")),
+        }
+        if let Revision::Commit { dependencies, .. } = revision {
+            match self.check_dependencies(dependencies, &mut report.failures) {
+                Ok(found) => {
+                    found.into_iter().for_each(|v| report.add(v));
+                    report.dependencies = dependencies.len();
+                }
+                Err(error) => report.failures.push(format!("OSV, for dependencies: {error:#}")),
+            }
         }
         // The other source may have settled it.
         let found = &report.found;
@@ -192,6 +240,80 @@ impl<'a> Checker<'a> {
         report.found.sort_by_key(|v| (Reverse(v.severity), Reverse(v.id().to_string())));
         report
     }
+
+    fn ask_osv(&self, revision: Revision, version: Option<&Version>) -> anyhow::Result<Vec<Vulnerability>> {
+        let mut found = Vec::new();
+        match (revision, &self.project_url) {
+            (Revision::Release { tag }, Some(url)) => {
+                for record in self.client.osv_by_tag(url, tag)?.iter().filter(|r| r.withdrawn.is_none()) {
+                    if let Some(fixed_in) = record.affects(url, tag, version) {
+                        found.push(record.to_vulnerability(fixed_in));
+                    }
+                }
+            }
+            (Revision::Release { .. }, None) => {}
+            // Unlike tags, commits are matched exactly.
+            (Revision::Commit { commit, .. }, _) => {
+                for record in self.client.osv_by_commit(commit)?.iter().filter(|r| r.withdrawn.is_none()) {
+                    found.push(record.to_vulnerability(record.first_fix_after(version)));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Missing details of one vulnerability are no reason to keep quiet about the others.
+    fn check_dependencies(
+        &self,
+        dependencies: &[Dependency],
+        failures: &mut Vec<String>,
+    ) -> anyhow::Result<Vec<Vulnerability>> {
+        let query = |d: &Dependency| match &d.commit {
+            Some(commit) => json!({ "commit": commit }),
+            None => json!({ "package": { "ecosystem": CRATES_IO, "name": d.name }, "version": d.version }),
+        };
+        let ids = self.client.osv_batch(&dependencies.iter().map(query).collect::<Vec<_>>())?;
+
+        // Usually there are few, but in a project that nobody has touched for years it adds up.
+        const WORKERS: usize = 8;
+        let unique: Vec<&String> = ids.iter().flatten().collect::<BTreeSet<_>>().into_iter().collect();
+        let mut records = BTreeMap::new();
+        for batch in unique.chunks(WORKERS) {
+            let fetched: Vec<_> = thread::scope(|scope| {
+                let threads: Vec<_> = batch.iter().map(|id| scope.spawn(|| self.client.osv_record(id))).collect();
+                threads.into_iter().map(|t| t.join().expect("lookup panicked")).collect()
+            });
+            for (id, record) in batch.iter().zip(fetched) {
+                match record {
+                    Ok(record) => drop(records.insert(*id, record)),
+                    Err(error) => failures.push(format!("OSV, for {}: {error:#}", clean(id))),
+                }
+            }
+        }
+
+        let found = dependencies.iter().zip(&ids);
+        let found =
+            found.map(|(d, ids)| in_dependency(d, &ids.iter().filter_map(|id| records.get(id)).collect::<Vec<_>>()));
+        Ok(found.flatten().collect())
+    }
+}
+
+const CRATES_IO: &str = "crates.io";
+
+/// Turns what OSV returned for a dependency into what matters on this machine.
+fn in_dependency(dependency: &Dependency, records: &[&OsvRecord]) -> Vec<Vulnerability> {
+    let records: Vec<_> = records.iter().filter(|r| r.withdrawn.is_none()).collect();
+    // Several databases have the same bug, but only RustSec says which systems it is about.
+    let elsewhere: Vec<&str> =
+        records.iter().filter(|r| r.is_for_other_systems(&dependency.name)).flat_map(|r| r.names()).collect();
+    let relevant = records.iter().filter(|r| !r.is_informational(&dependency.name));
+    let relevant = relevant.filter(|r| !r.names().any(|n| elsewhere.contains(&n)));
+    relevant
+        .map(|record| Vulnerability {
+            dependency: Some(clean(&format!("{} {}", dependency.name, dependency.version))),
+            ..record.to_vulnerability(record.crate_fix(dependency))
+        })
+        .collect()
 }
 
 /// A security advisory published in a GitHub repository.
@@ -241,6 +363,7 @@ impl Advisory {
             summary: clean(self.summary.as_deref().unwrap_or_default()),
             fixed_in: fixed_in.map(|f| clean(&f)),
             url: clean(&self.html_url),
+            dependency: None,
         }
     }
 }
@@ -277,6 +400,9 @@ pub struct OsvRecord {
     severity: Vec<OsvSeverity>,
     #[serde(default)]
     affected: Vec<OsvAffected>,
+    /// Anything goes here, depending on where the record is from.
+    #[serde(default)]
+    database_specific: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -286,15 +412,28 @@ struct OsvSeverity {
 
 #[derive(Debug, Deserialize)]
 struct OsvAffected {
+    package: Option<OsvPackage>,
     #[serde(default)]
     ranges: Vec<OsvRange>,
     #[serde(default)]
     versions: Vec<String>,
+    #[serde(default)]
+    ecosystem_specific: Value,
+    #[serde(default)]
+    database_specific: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct OsvPackage {
+    ecosystem: String,
+    name: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct OsvRange {
     repo: Option<String>,
+    #[serde(default)]
+    events: Vec<OsvEvent>,
     #[serde(default)]
     database_specific: OsvRangeDetails,
 }
@@ -324,40 +463,74 @@ impl OsvRecord {
     ///
     /// OSV's search matches tags loosely and returns bugs that were fixed long before the
     /// version asked for, so its answers need checking.
-    fn affects(&self, owner: &str, repo: &str, tag: &str, version: Option<&Version>) -> Option<Option<String>> {
-        let ours = format!("https://github.com/{owner}/{repo}");
+    fn affects(&self, project_url: &str, tag: &str, version: Option<&Version>) -> Option<Option<String>> {
+        let is_ours = |r: &&OsvRange| {
+            r.repo.as_deref().is_some_and(|r| r.trim_end_matches(".git").eq_ignore_ascii_case(project_url))
+        };
         for affected in &self.affected {
-            let extracted: Vec<&OsvExtracted> = affected
-                .ranges
-                .iter()
-                .filter(|r| r.repo.as_deref().is_some_and(|r| r.trim_end_matches(".git").eq_ignore_ascii_case(&ours)))
-                .flat_map(|r| &r.database_specific.extracted_events)
-                .collect();
-            let is_ours = affected
-                .ranges
-                .iter()
-                .any(|r| r.repo.as_deref().is_some_and(|r| r.trim_end_matches(".git").eq_ignore_ascii_case(&ours)));
-            if !is_ours {
+            let ranges: Vec<&OsvRange> = affected.ranges.iter().filter(is_ours).collect();
+            if ranges.is_empty() {
                 continue;
             }
-            let in_range = version.and_then(|v| extracted.iter().find(|e| e.contains(v)));
+            let mut extracted = ranges.iter().flat_map(|r| &r.database_specific.extracted_events);
+            let in_range = version.and_then(|v| extracted.find(|e| e.contains(v)));
             if in_range.is_some() || affected.versions.iter().any(|v| v == tag) {
-                let fix = |e: &&OsvExtracted| e.fixed().map(|(text, _)| text.to_string());
-                let newer = |e: &&&OsvExtracted| e.fixed().is_some_and(|(_, fix)| version.is_some_and(|v| fix > *v));
-                return Some(in_range.and_then(fix).or_else(|| extracted.iter().find(newer).and_then(fix)));
+                let fix = in_range.and_then(|e| e.fixed()).map(|(text, _)| text.to_string());
+                return Some(fix.or_else(|| self.first_fix_after(version)));
             }
         }
         None
     }
 
+    /// The lowest version with a fix that is newer than the given one.
+    fn first_fix_after(&self, version: Option<&Version>) -> Option<String> {
+        let ranges = self.affected.iter().flat_map(|a| &a.ranges);
+        let fixes = ranges.flat_map(|r| &r.database_specific.extracted_events).filter_map(OsvExtracted::fixed);
+        let newer = fixes.filter(|(_, fix)| version.is_some_and(|v| fix > v));
+        newer.min_by(|a, b| a.1.cmp(&b.1)).map(|(text, _)| text.to_string())
+    }
+
+    fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.id).chain(&self.aliases).map(String::as_str)
+    }
+
+    fn about_crate(&self, name: &str) -> impl Iterator<Item = &OsvAffected> {
+        self.affected
+            .iter()
+            .filter(move |a| a.package.as_ref().is_some_and(|p| p.ecosystem == CRATES_IO && p.name == name))
+    }
+
+    /// RustSec also has notices, for example that a crate is no longer maintained.
+    fn is_informational(&self, name: &str) -> bool {
+        self.about_crate(name).any(|a| a.database_specific["informational"].is_string())
+    }
+
+    fn is_for_other_systems(&self, name: &str) -> bool {
+        let excludes = |list: &Value, ours: &str| {
+            list.as_array().is_some_and(|l| !l.is_empty() && !l.iter().any(|v| v.as_str() == Some(ours)))
+        };
+        let mut about = self.about_crate(name).map(|a| &a.ecosystem_specific["affects"]).peekable();
+        about.peek().is_some() && about.all(|a| excludes(&a["os"], consts::OS) || excludes(&a["arch"], consts::ARCH))
+    }
+
+    /// The lowest version of a crate with the fix that is newer than the one in use.
+    fn crate_fix(&self, dependency: &Dependency) -> Option<String> {
+        let current = Version::parse(&dependency.version)?;
+        let events = self.about_crate(&dependency.name).flat_map(|a| &a.ranges).flat_map(|r| &r.events);
+        let fixes = events.filter_map(|e| e.fixed.as_deref()).filter_map(|f| Some((f, Version::parse(f)?)));
+        fixes.filter(|(_, fix)| *fix > current).min_by(|a, b| a.1.cmp(&b.1)).map(|(text, _)| text.to_string())
+    }
+
     fn to_vulnerability(&self, fixed_in: Option<String>) -> Vulnerability {
+        let rating = Severity::parse(self.database_specific["severity"].as_str().unwrap_or_default());
         let summary = self.summary.as_deref().or(self.details.as_deref()).unwrap_or_default();
         Vulnerability {
-            ids: std::iter::once(&self.id).chain(&self.aliases).map(|id| clean(id)).collect(),
-            severity: self.severity.iter().map(|s| cvss3_severity(&s.score)).max().unwrap_or(Severity::Unknown),
+            ids: self.names().map(clean).collect(),
+            severity: self.severity.iter().map(|s| cvss3_severity(&s.score)).max().unwrap_or(rating).max(rating),
             summary: clean(summary),
             fixed_in: fixed_in.map(|f| clean(&f)),
             url: format!("https://osv.dev/vulnerability/{}", clean(&self.id)),
+            dependency: None,
         }
     }
 }
@@ -440,7 +613,7 @@ fn cvss3_score(vector: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{Value, from_value, json};
+    use serde_json::from_value;
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()
@@ -492,7 +665,9 @@ mod tests {
 
     #[test]
     fn osv_answers_are_checked() {
-        let check = |record: &OsvRecord, tag: &str| record.affects("O", "r", tag, Version::from_tag(tag).as_ref());
+        let check = |record: &OsvRecord, tag: &str| {
+            record.affects("https://github.com/O/r", tag, Version::from_tag(tag).as_ref())
+        };
         let repo = "https://github.com/o/r";
         // As for CVE-2023-3515, which OSV returns when asked about gitea 1.21.0.
         let fixed = json!([
@@ -514,6 +689,36 @@ mod tests {
     }
 
     #[test]
+    fn only_relevant_dependency_records_count() {
+        let record = |id: &str, alias: &str, os: Value, informational: Value| -> OsvRecord {
+            from_value(json!({
+                "id": id, "aliases": [alias], "summary": "It breaks", "database_specific": { "severity": "HIGH" },
+                "affected": [{
+                    "package": { "ecosystem": "crates.io", "name": "mio" },
+                    "ranges": [{ "type": "SEMVER", "events": [
+                        { "introduced": "0" }, { "fixed": "0.7.9" }, { "introduced": "0.8.0" }, { "fixed": "0.8.11" },
+                    ] }],
+                    "ecosystem_specific": { "affects": { "arch": [], "os": os } },
+                    "database_specific": { "informational": informational },
+                }],
+            }))
+            .unwrap()
+        };
+        let mio = Dependency { name: "mio".into(), version: "0.8.10".into(), commit: None };
+        let check = |records: &[&OsvRecord]| in_dependency(&mio, records);
+        let github = record("GHSA-1", "CVE-1", json!([]), Value::Null);
+
+        let found = check(&[&github, &record("RUSTSEC-1", "CVE-1", json!(["linux", "macos"]), Value::Null)]);
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[0].severity, found[0].fixed_in.as_deref()), (Severity::High, Some("0.8.11")));
+        assert_eq!(found[0].dependency.as_deref(), Some("mio 0.8.10"));
+        // As for RUSTSEC-2024-0019, of which GitHub's version does not say that it is about Windows.
+        assert_eq!(check(&[&github, &record("RUSTSEC-1", "CVE-1", json!(["windows"]), Value::Null)]).len(), 0);
+        assert_eq!(check(&[&github, &record("RUSTSEC-2", "CVE-2", json!(["windows"]), Value::Null)]).len(), 1);
+        assert_eq!(check(&[&record("RUSTSEC-3", "", json!([]), json!("unmaintained"))]).len(), 0);
+    }
+
+    #[test]
     fn reports_merge_by_alias_and_compare() {
         let vulnerability = |ids: &[&str], severity, fixed_in: Option<&str>| Vulnerability {
             ids: ids.iter().map(|s| s.to_string()).collect(),
@@ -521,6 +726,7 @@ mod tests {
             summary: String::new(),
             fixed_in: fixed_in.map(Into::into),
             url: String::new(),
+            dependency: None,
         };
         let mut new = Report::default();
         new.add(vulnerability(&["GHSA-a", "CVE-1"], Severity::High, None));
@@ -532,7 +738,7 @@ mod tests {
 
         let mut old = Report::default();
         old.add(vulnerability(&["GO-1"], Severity::Unknown, None));
-        let introduced: Vec<_> = new.not_in(&old).iter().map(|v| v.id()).collect();
+        let introduced: Vec<_> = new.not_in(&[&old]).iter().map(|v| v.id()).collect();
         assert_eq!(introduced, ["GHSA-b"]);
     }
 

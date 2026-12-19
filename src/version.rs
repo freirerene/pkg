@@ -39,6 +39,10 @@ impl Version {
         Some(Version { numbers, pre: parts(pre)? })
     }
 
+    pub fn is_pre_release(&self) -> bool {
+        !self.pre.is_empty()
+    }
+
     /// Extracts the version from a release tag such as `v1.2.3`, `jq-1.8` or `cli/v2.0`.
     pub fn from_tag(tag: &str) -> Option<Self> {
         let number = number(tag)?;

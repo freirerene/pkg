@@ -63,7 +63,7 @@ fn decompress(file: BufReader<File>, compression: Compression) -> Result<Box<dyn
 
 /// Sets modes to 755 or 644. Archives carry whatever the packager's machine had: private
 /// modes would break system installs, and zips often lack the executable bit altogether.
-fn normalize_permissions(path: &Path) -> Result<()> {
+pub fn normalize_permissions(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if meta.is_dir() {
         fs::set_permissions(path, Permissions::from_mode(0o755))?;
@@ -173,9 +173,14 @@ pub fn find_binaries(files: &Path, repo: &str, wanted: &[String], host: &Platfor
         .collect()
 }
 
+/// Whether the result of an installation has no commands, but something for others to build with.
+pub fn is_library_package(files: &Path) -> bool {
+    !files.join("bin").exists() && ["include", "lib", "lib64", "share"].iter().any(|d| files.join(d).is_dir())
+}
+
 /// Archives usually hold a single `name-version-platform/` directory. Returns the path of the
 /// innermost one, relative to `files`.
-fn top_dir(files: &Path) -> Result<PathBuf> {
+pub fn top_dir(files: &Path) -> Result<PathBuf> {
     let mut dir = PathBuf::new();
     loop {
         let entries = fs::read_dir(files.join(&dir))?.collect::<io::Result<Vec<_>>>()?;

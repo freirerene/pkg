@@ -1,25 +1,40 @@
 //! Where packages live on disk.
 //!
 //! ```text
-//! <root>/packages/<owner>/<repo>/receipt.json   what was installed, and from where
-//! <root>/packages/<owner>/<repo>/files/         the unpacked release
+//! <root>/packages/<owner>/<repo>/receipt.json   what is installed, and from where
+//! <root>/packages/<owner>/<repo>/<build>/       its files
 //! <root>/staging/                               work in progress, same filesystem as packages/
-//! <bin>/<command>                               symlink into files/
+//! <root>/distro.json                            packages of the distribution that we installed
+//! <bin>/<command>                               symlink into <build>/
+//! <data>/applications/<name>.desktop and such    likewise, see `desktop`
 //! ```
+//!
+//! There can be several builds of a package: the one in the receipt, and older ones for as long
+//! as other packages use them. A build never changes once it is in place. The receipt decides
+//! what is installed, so replacing that is what makes a change happen; everything else can be
+//! brought in line with it later, which `tidy` does.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File, Permissions},
     io::{self, ErrorKind},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use crate::{extract::Binary, spec::Spec};
+use crate::{
+    desktop::{self, Shared},
+    extract::Binary,
+    lockfile::Dependency,
+    recipe::Choices,
+    spec::Origin,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -29,33 +44,109 @@ pub enum Scope {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Receipt {
-    pub owner: String,
-    pub repo: String,
-    /// The release tag.
+    pub origin: Origin,
+    /// The release tag, or a description of the commit.
     pub version: String,
     /// Whether the user asked for this very version, so that updates leave it alone.
     #[serde(default)]
     pub pinned: bool,
+    /// Whether this is only here because other packages need it.
+    #[serde(default)]
+    pub automatic: bool,
     /// The user's `--asset` and `--bin`, to make the same choice when updating.
     #[serde(default)]
     pub asset_filter: Option<String>,
     #[serde(default)]
     pub bin_filter: Vec<String>,
     pub source: Source,
+    /// The directory with the files.
+    #[serde(default = "first_layout")]
+    pub build: String,
+    /// The builds of other packages that this one was made with, including what those use.
+    #[serde(default)]
+    pub uses: Vec<Use>,
     pub binaries: Vec<Binary>,
+    /// What it has for the desktop.
+    #[serde(default)]
+    pub shared: Vec<Shared>,
+    /// Programs that it calls when it runs, according to the project.
+    #[serde(default)]
+    pub runtime: Vec<String>,
+    /// And those according to the user.
+    #[serde(default)]
+    pub extra_runtime: Vec<String>,
 }
 
-/// How the files came to be. Packages built from a checkout will get their own variant.
+fn first_layout() -> String {
+    "files".into()
+}
+
+/// A reference to a build of another package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Use {
+    pub origin: Origin,
+    pub build: String,
+}
+
+impl Receipt {
+    /// What gets linked into the directory for commands. Automatic packages keep theirs to
+    /// themselves, because nobody asked for them.
+    pub fn commands(&self) -> &[Binary] {
+        if self.automatic { &[] } else { &self.binaries }
+    }
+
+    /// All programs that it calls when it runs.
+    pub fn programs(&self) -> impl Iterator<Item = &String> {
+        self.runtime.iter().chain(&self.extra_runtime)
+    }
+
+    fn uses(&self, origin: &Origin) -> bool {
+        self.uses.iter().any(|u| u.origin.is_same(origin))
+    }
+}
+
+/// How the files came to be.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Source {
-    Release { asset: String, url: String, sha256: String },
+    Release {
+        asset: String,
+        url: String,
+        sha256: String,
+    },
+    Build {
+        /// What was cloned.
+        url: String,
+        commit: String,
+        /// The tag, branch or commit that was asked for. Branches are followed.
+        reference: Option<String>,
+        /// Whether to follow releases rather than a branch.
+        #[serde(default)]
+        latest_tag: bool,
+        /// The closest tag at or before the commit.
+        tag: Option<String>,
+        #[serde(default)]
+        choices: Choices,
+        /// What it was built from, as far as known, to look for vulnerabilities again.
+        #[serde(default)]
+        dependencies: Vec<Dependency>,
+    },
 }
 
 pub struct Store {
     pub scope: Scope,
     root: PathBuf,
     pub bin_dir: PathBuf,
+    /// Where desktops look for what packages share, among other places.
+    data_dir: PathBuf,
+}
+
+/// A symlink to a file of a package.
+struct Link {
+    path: PathBuf,
+    target: PathBuf,
+    is_command: bool,
 }
 
 /// Exclusive access to a store, released on drop.
@@ -63,17 +154,21 @@ pub struct Lock(#[allow(dead_code)] File);
 
 impl Store {
     pub fn open(scope: Scope) -> Result<Self> {
-        let (root, bin_dir) = match scope {
-            Scope::System => ("/usr/local/lib/pkg".into(), "/usr/local/bin".into()),
+        let (data_dir, bin_dir) = match scope {
+            Scope::System => (PathBuf::from("/usr/local/share"), "/usr/local/bin".into()),
             Scope::User => {
                 let home =
                     env::home_dir().filter(|h| h.is_absolute()).context("cannot determine your home directory")?;
                 // The XDG spec says to ignore relative paths.
                 let data = env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-                (data.unwrap_or_else(|| home.join(".local/share")).join("pkg"), home.join(".local/bin"))
+                (data.unwrap_or_else(|| home.join(".local/share")), home.join(".local/bin"))
             }
         };
-        Ok(Store { scope, root, bin_dir })
+        let root = match scope {
+            Scope::System => "/usr/local/lib/pkg".into(),
+            Scope::User => data_dir.join("pkg"),
+        };
+        Ok(Store { scope, root, bin_dir, data_dir })
     }
 
     /// Creates the directories and takes the lock. Fails early, with advice, if not permitted.
@@ -91,7 +186,11 @@ impl Store {
             }
             Ok(file)
         };
-        attempt().map(Lock).map_err(|e| match (e.kind(), self.scope) {
+        let finish = |file| {
+            self.tidy();
+            Lock(file)
+        };
+        attempt().map(finish).map_err(|e| match (e.kind(), self.scope) {
             (ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem, Scope::System) => {
                 let exe = env::current_exe().map_or_else(|_| "pkg".into(), |p| p.display().to_string());
                 let args: Vec<String> = env::args().skip(1).collect();
@@ -120,22 +219,70 @@ impl Store {
         tempfile::tempdir_in(self.root.join("staging")).context("cannot create staging directory")
     }
 
-    /// GitHub names are case-insensitive, so paths are lowercase.
-    fn package_dir(&self, owner: &str, repo: &str) -> PathBuf {
-        self.root.join("packages").join(owner.to_lowercase()).join(repo.to_lowercase())
+    fn package_dir(&self, origin: &Origin) -> PathBuf {
+        self.root.join("packages").join(origin.store_path())
     }
 
-    pub fn receipt(&self, spec: &Spec) -> Result<Option<Receipt>> {
-        read_receipt(&self.package_dir(&spec.owner, &spec.repo))
+    /// Where the files of a build are once it is installed.
+    pub fn files_dir(&self, origin: &Origin, build: &str) -> PathBuf {
+        self.package_dir(origin).join(build)
     }
 
-    /// Changes the receipt of an installed package.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// A name for a new build.
+    pub fn new_build_id(&self, origin: &Origin, version: &str) -> String {
+        let safe = |c: char| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' };
+        let version: String = version.trim_start_matches(['.', '-']).chars().take(40).map(safe).collect();
+        let package = self.package_dir(origin);
+        let mut ids = (1..).map(|n| format!("{version}-{n}"));
+        ids.find(|id| package.join(id).symlink_metadata().is_err()).expect("there are enough numbers")
+    }
+
+    /// Moves the files of a build to where they belong. This does not make it the installed one.
+    pub fn place(&self, files: TempDir, origin: &Origin, build: &str) -> Result<()> {
+        let target = self.files_dir(origin, build);
+        fs::set_permissions(files.path(), Permissions::from_mode(0o755))?;
+        self.ensure_dir(target.parent().expect("it is in the package's directory"))?;
+        // Some makefiles install right away, and then there is something already. It was made by a
+        // build that did not know when to stop, so do not rely on it.
+        if target.symlink_metadata().is_ok() {
+            fs::remove_dir_all(&target).with_context(|| format!("cannot remove {}", target.display()))?;
+        }
+        fs::rename(files.path(), &target).with_context(|| format!("cannot create {}", target.display()))?;
+        // There is nothing left for it to delete.
+        let _ = files.keep();
+        Ok(())
+    }
+
+    /// Gets rid of a build that was put in place but did not become the installed one.
+    pub fn discard(&self, origin: &Origin, build: &str) {
+        let _ = fs::remove_dir_all(self.files_dir(origin, build));
+        let _ = fs::remove_dir(self.package_dir(origin));
+        let _ = fs::remove_dir(self.package_dir(origin).parent().expect("package dir has a parent"));
+    }
+
+    pub fn receipt(&self, origin: &Origin) -> Result<Option<Receipt>> {
+        read_receipt(&self.package_dir(origin))
+    }
+
+    /// Writes the receipt of a package, whose files have to be in place.
     pub fn update_receipt(&self, receipt: &Receipt) -> Result<()> {
-        let path = self.package_dir(&receipt.owner, &receipt.repo).join("receipt.json");
-        let staging = self.staging()?;
-        let temp = staging.path().join("receipt.json");
-        write_receipt(&temp, receipt)?;
-        fs::rename(&temp, &path).with_context(|| format!("cannot write {}", path.display()))
+        self.write(self.package_dir(&receipt.origin).join(RECEIPT), receipt)
+    }
+
+    /// Makes an automatic package one that the user asked for.
+    pub fn adopt(&self, receipt: &mut Receipt, force: bool) -> Result<()> {
+        receipt.automatic = false;
+        if !force {
+            self.check_commands(receipt)?;
+        }
+        self.update_receipt(receipt)?;
+        self.link_all(receipt, |link| link.is_command || force)?;
+        self.refresh_menu(&[receipt]);
+        Ok(())
     }
 
     pub fn list(&self) -> Result<Vec<Receipt>> {
@@ -145,118 +292,290 @@ impl Store {
                 receipts.extend(read_receipt(&package)?);
             }
         }
-        receipts.sort_by_key(|r| (r.owner.to_lowercase(), r.repo.to_lowercase()));
+        receipts.sort_by_key(|r| r.origin.to_string().to_lowercase());
         Ok(receipts)
     }
 
-    /// Puts `staged/files` in place as the package described by `receipt` and links its commands,
-    /// replacing a previous version. On failure the previous version is restored.
+    /// Makes a build that is in place the installed one and links its commands. On failure, the
+    /// previous version stays, and the new build gets deleted.
     ///
-    /// Commands that belong to something else are only replaced with `force`.
-    pub fn commit(&self, staged: &Path, receipt: &Receipt, force: bool) -> Result<()> {
-        let package = self.package_dir(&receipt.owner, &receipt.repo);
-        if !force {
-            for binary in &receipt.binaries {
-                self.check_free(&binary.name, &package)?;
+    /// Files that belong to something else are only replaced with `force`. Without it, that is an
+    /// error for a command, while anything for the desktop gets left out.
+    pub fn commit(&self, receipt: &Receipt, force: bool) -> Result<()> {
+        let package = self.package_dir(&receipt.origin);
+        let previous = self.receipt(&receipt.origin);
+        let result = (|| {
+            if !force {
+                self.check_commands(receipt)?;
             }
-        }
-        write_receipt(&staged.join("receipt.json"), receipt)?;
-        fs::set_permissions(staged, Permissions::from_mode(0o755))?;
-
-        let previous = read_receipt(&package)?;
-        let backup_dir = self.staging()?;
-        let backup = backup_dir.path().join("previous");
-        self.ensure_dir(package.parent().expect("package dir has a parent"))?;
-        let had_previous = match fs::rename(&package, &backup) {
-            Ok(()) => true,
-            Err(e) if e.kind() == ErrorKind::NotFound => false,
-            Err(e) => return Err(e).context("cannot move the previous version away"),
-        };
-
-        let result = fs::rename(staged, &package)
-            .context("cannot move the package into place")
-            .and_then(|()| self.link_all(&package, &receipt.binaries));
+            self.update_receipt(receipt)?;
+            self.link_all(receipt, |link| link.is_command || force)
+        })();
+        let previous = previous?;
         if let Err(error) = result {
             // Best effort: the original error is the one worth reporting.
-            let _ = self.unlink_all(&package, &receipt.binaries);
-            let _ = fs::remove_dir_all(&package);
-            if had_previous && fs::rename(&backup, &package).is_ok() {
-                let _ = self.link_all(&package, previous.as_ref().map_or(&[], |p| &p.binaries));
-            }
+            let _ = match &previous {
+                Some(previous) => self
+                    .update_receipt(previous)
+                    .and_then(|()| self.link_all(previous, |link| link.is_command))
+                    .and_then(|()| self.unlink(&package, &self.links(previous))),
+                None => self.unlink(&package, &[]).and_then(|()| Ok(fs::remove_file(package.join(RECEIPT))?)),
+            };
+            self.discard(&receipt.origin, &receipt.build);
             return Err(error);
         }
-
-        // Commands the new version no longer has.
-        let mut stale = previous.map_or_else(Vec::new, |p| p.binaries);
-        stale.retain(|old| receipt.binaries.iter().all(|new| new.name != old.name));
-        self.unlink_all(&package, &stale)
+        // What the new version no longer has.
+        self.unlink(&package, &self.links(receipt))?;
+        self.refresh_menu(&[Some(receipt), previous.as_ref()].into_iter().flatten().collect::<Vec<_>>());
+        self.tidy();
+        Ok(())
     }
 
     /// Uninstalls a package.
     pub fn remove(&self, receipt: &Receipt) -> Result<()> {
-        let package = self.package_dir(&receipt.owner, &receipt.repo);
-        self.unlink_all(&package, &receipt.binaries)?;
+        let package = self.package_dir(&receipt.origin);
+        self.unlink(&package, &[])?;
+        self.refresh_menu(&[receipt]);
+        // In this order, an interruption leaves something that `tidy` recognizes.
+        fs::remove_file(package.join(RECEIPT)).with_context(|| format!("cannot remove {}", package.display()))?;
         fs::remove_dir_all(&package).with_context(|| format!("cannot remove {}", package.display()))?;
         // Only succeeds if this was the owner's last package.
         let _ = fs::remove_dir(package.parent().expect("package dir has a parent"));
         Ok(())
     }
 
-    fn check_free(&self, command: &str, package: &Path) -> Result<()> {
-        let link = self.bin_dir.join(command);
-        if link.symlink_metadata().is_err() || links_into(&link, package) {
+    /// The packages that were built with the given one.
+    pub fn dependents(&self, origin: &Origin) -> Result<Vec<Receipt>> {
+        Ok(self.list()?.into_iter().filter(|r| r.uses(origin)).collect())
+    }
+
+    /// The first package of which there is another build by now than the one this was made with.
+    pub fn outdated_use(&self, receipt: &Receipt) -> Result<Option<Origin>> {
+        for item in &receipt.uses {
+            if self.receipt(&item.origin)?.is_some_and(|r| r.build != item.build) {
+                return Ok(Some(item.origin.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Brings everything in line with the receipts: finishes what was interrupted, and deletes
+    /// builds that nothing uses any more.
+    fn tidy(&self) {
+        // If one of them cannot be read, there is no telling what it uses.
+        let Ok(receipts) = self.list() else { return };
+        let mut needed: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut links = Vec::new();
+        for receipt in &receipts {
+            links.extend(self.links(receipt));
+            needed.insert(self.files_dir(&receipt.origin, &receipt.build));
+            needed.extend(receipt.uses.iter().map(|u| self.files_dir(&u.origin, &u.build)));
+            let _ = self.relink(receipt);
+        }
+        for owner in subdirs(&self.root.join("packages")).unwrap_or_default() {
+            for package in subdirs(&owner).unwrap_or_default() {
+                for build in subdirs(&package).unwrap_or_default() {
+                    if !needed.contains(&build) {
+                        let _ = fs::remove_dir_all(&build);
+                    }
+                }
+                // These only succeed if there is nothing left.
+                let _ = fs::remove_dir(&package);
+            }
+            let _ = fs::remove_dir(&owner);
+        }
+        for link in self.links_into(&self.root.join("packages")).unwrap_or_default() {
+            if !link.exists() && links.iter().all(|l| l.path != link) {
+                let _ = fs::remove_file(&link);
+            }
+        }
+    }
+
+    /// Repairs the links of a package, except for those that others have taken over.
+    fn relink(&self, receipt: &Receipt) -> Result<()> {
+        if self.link_problems(receipt).is_empty() {
             return Ok(());
         }
-        let owner = match fs::read_link(&link) {
-            Ok(target) => match target.strip_prefix(self.root.join("packages")) {
-                Ok(inside) => {
-                    let name: PathBuf = inside.components().take(2).collect();
-                    format!("belongs to {}", name.display())
-                }
-                Err(_) => "was not installed by pkg".into(),
-            },
-            Err(_) => "was not installed by pkg".into(),
+        self.link_all(receipt, |_| false)
+    }
+
+    /// What gets linked to a package. Nobody asked for automatic ones, so those have nothing.
+    fn links(&self, receipt: &Receipt) -> Vec<Link> {
+        let files = self.files_dir(&receipt.origin, &receipt.build);
+        let command =
+            |b: &Binary| Link { path: self.bin_dir.join(&b.name), target: files.join(&b.path), is_command: true };
+        let shared =
+            |s: &Shared| Link { path: self.data_dir.join(&s.name), target: files.join(&s.path), is_command: false };
+        receipt.commands().iter().map(command).chain(self.shared(receipt).map(shared)).collect()
+    }
+
+    /// What a package adds to the desktop.
+    pub fn shared<'r>(&self, receipt: &'r Receipt) -> impl Iterator<Item = &'r Shared> {
+        // Login screens offer their sessions to all users, so they have to ignore what is in the
+        // home of one.
+        let is_seen = |s: &&Shared| self.scope == Scope::System || !s.is_session();
+        receipt.shared.iter().filter(|_| !receipt.automatic).filter(move |s| is_seen(s))
+    }
+
+    /// What is wrong with the links to a package.
+    pub fn link_problems(&self, receipt: &Receipt) -> Vec<String> {
+        let problem = |Link { path, target, is_command }: Link| match fs::read_link(&path) {
+            Ok(actual) if actual == target && target.exists() => None,
+            Ok(actual) if actual == target => Some(format!("{} is missing", target.display())),
+            _ if path.symlink_metadata().is_err() => Some(format!("{} is missing", path.display())),
+            // It may well be the user who has changed an entry of the menu.
+            _ => is_command.then(|| format!("{} belongs to something else", path.display())),
+        };
+        self.links(receipt).into_iter().filter_map(problem).collect()
+    }
+
+    /// Files that something else has in place of what a package shares.
+    pub fn left_out(&self, receipt: &Receipt) -> Vec<PathBuf> {
+        let is_other = |l: &Link| !l.is_command && fs::read_link(&l.path).ok().as_ref() != Some(&l.target);
+        self.links(receipt)
+            .into_iter()
+            .filter(is_other)
+            .map(|l| l.path)
+            .filter(|p| p.symlink_metadata().is_ok())
+            .collect()
+    }
+
+    /// Packages that we had the distribution install, each with the packages of ours that may
+    /// need it for building.
+    pub fn distro_packages(&self) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        match fs::read(self.root.join(DISTRO)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).with_context(|| format!("{DISTRO} is damaged")),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e).with_context(|| format!("cannot read {DISTRO}")),
+        }
+    }
+
+    pub fn record_distro_packages(&self, packages: &[String], origin: Option<&Origin>) -> Result<()> {
+        let mut known = self.distro_packages()?;
+        for package in packages {
+            // Git and the like are for ourselves, so nothing of ours needs them.
+            let users = known.entry(package.clone()).or_default();
+            users.insert(origin.map_or_else(|| OURSELVES.to_string(), Origin::to_string));
+        }
+        self.write(DISTRO, &known)
+    }
+
+    /// Notes that a package was built while all of these were there. It may have used any of
+    /// them, since only what is missing gets noticed.
+    pub fn note_distro_use(&self, origin: &Origin) -> Result<()> {
+        let mut known = self.distro_packages()?;
+        if known.is_empty() {
+            return Ok(());
+        }
+        for users in known.values_mut() {
+            users.insert(origin.to_string());
+        }
+        self.write(DISTRO, &known)
+    }
+
+    /// Packages of the distribution that we installed for something that is gone.
+    pub fn unneeded_distro_packages(&self) -> Result<Vec<String>> {
+        let installed: BTreeSet<String> = self.list()?.iter().map(|r| r.origin.to_string()).collect();
+        let is_needed = |users: &BTreeSet<String>| users.iter().any(|u| u == OURSELVES || installed.contains(u));
+        Ok(self.distro_packages()?.into_iter().filter(|(_, users)| !is_needed(users)).map(|(name, _)| name).collect())
+    }
+
+    fn check_commands(&self, receipt: &Receipt) -> Result<()> {
+        let package = self.package_dir(&receipt.origin);
+        self.links(receipt).iter().filter(|l| l.is_command).try_for_each(|l| self.check_free(&l.path, &package))
+    }
+
+    /// Fails if there is something that does not belong to the package.
+    fn check_free(&self, link: &Path, package: &Path) -> Result<()> {
+        if link.symlink_metadata().is_err() || links_into(link, package) {
+            return Ok(());
+        }
+        let packages = self.root.join("packages");
+        let target = fs::read_link(link).ok();
+        let inside = target.as_deref().and_then(|t| t.strip_prefix(&packages).ok());
+        let package = inside.map(|i| packages.join(i.components().take(2).collect::<PathBuf>()));
+        let owner = match package.map(|p| read_receipt(&p)) {
+            Some(Ok(Some(receipt))) => format!("belongs to {}", receipt.origin),
+            _ => "was not installed by pkg".into(),
         };
         bail!("{} already exists and {owner}; use --force to replace it", link.display());
     }
 
-    fn link_all(&self, package: &Path, binaries: &[Binary]) -> Result<()> {
-        for binary in binaries {
-            let link = self.bin_dir.join(&binary.name);
-            // Rename over the old link so the command never goes missing.
-            let temp = self.bin_dir.join(format!(".pkg-{}", binary.name));
-            let _ = fs::remove_file(&temp);
-            symlink(package.join("files").join(&binary.path), &temp)
-                .and_then(|()| fs::rename(&temp, &link))
-                .inspect_err(|_| drop(fs::remove_file(&temp)))
-                .with_context(|| format!("cannot create {}", link.display()))?;
-        }
-        Ok(())
+    /// Links what belongs to a package, also in place of something else if `may_replace`.
+    fn link_all(&self, receipt: &Receipt, may_replace: impl Fn(&Link) -> bool) -> Result<()> {
+        let package = self.package_dir(&receipt.origin);
+        let links = self.links(receipt).into_iter();
+        links.filter(|l| may_replace(l) || self.check_free(&l.path, &package).is_ok()).try_for_each(|l| self.link(&l))
     }
 
-    /// Removes links, leaving alone any that were since replaced by something else.
-    fn unlink_all(&self, package: &Path, binaries: &[Binary]) -> Result<()> {
-        for binary in binaries {
-            let link = self.bin_dir.join(&binary.name);
-            if links_into(&link, package) {
+    fn link(&self, Link { path, target, .. }: &Link) -> Result<()> {
+        let dir = path.parent().expect("links are in a directory");
+        // Rename over the old link so the command never goes missing.
+        let temp = dir.join(format!(".pkg-{}", path.file_name().unwrap_or_default().to_string_lossy()));
+        let _ = fs::remove_file(&temp);
+        self.ensure_dir(dir)
+            .and_then(|()| symlink(target, &temp))
+            .and_then(|()| fs::rename(&temp, path))
+            .inspect_err(|_| drop(fs::remove_file(&temp)))
+            .with_context(|| format!("cannot create {}", path.display()))
+    }
+
+    /// Removes the links into a package except for those to keep. Leaves alone any that were
+    /// since replaced by something else.
+    fn unlink(&self, package: &Path, keep: &[Link]) -> Result<()> {
+        for link in self.links_into(package)? {
+            if keep.iter().all(|k| k.path != link) {
                 fs::remove_file(&link).with_context(|| format!("cannot remove {}", link.display()))?;
             }
         }
         Ok(())
     }
+
+    /// Finds the links to anything in a directory.
+    fn links_into(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut links = Vec::new();
+        for entry in fs::read_dir(&self.bin_dir)? {
+            links.push(entry?.path());
+        }
+        for (shared, _) in desktop::DIRS {
+            let shared = self.data_dir.join(shared);
+            desktop::walk(&shared, &mut |path| links.push(path.to_path_buf()))
+                .with_context(|| format!("cannot read {}", shared.display()))?;
+        }
+        links.retain(|link| links_into(link, dir));
+        Ok(links)
+    }
+
+    /// Desktops look up in a cache which program opens what. They do without if this fails.
+    fn refresh_menu(&self, changed: &[&Receipt]) {
+        if changed.iter().any(|r| self.shared(r).any(Shared::is_menu_entry)) {
+            let mut command = Command::new("update-desktop-database");
+            let _ = command.arg("-q").arg(self.data_dir.join(desktop::MENU)).stderr(Stdio::null()).status();
+        }
+    }
+
+    /// Replaces a file of the store in one go.
+    fn write(&self, path: impl AsRef<Path>, content: &impl Serialize) -> Result<()> {
+        let path = self.root.join(path);
+        let staging = self.staging()?;
+        let temp = staging.path().join("file");
+        fs::write(&temp, serde_json::to_string_pretty(content)?)?;
+        fs::set_permissions(&temp, Permissions::from_mode(0o644))?;
+        fs::rename(&temp, &path).with_context(|| format!("cannot write {}", path.display()))
+    }
 }
+
+const RECEIPT: &str = "receipt.json";
+const DISTRO: &str = "distro.json";
+/// Stands for this program where otherwise there are names of packages.
+const OURSELVES: &str = "pkg";
 
 fn links_into(link: &Path, package: &Path) -> bool {
     fs::read_link(link).is_ok_and(|target| target.starts_with(package))
 }
 
-fn write_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
-    fs::write(path, serde_json::to_string_pretty(receipt)?)?;
-    Ok(fs::set_permissions(path, Permissions::from_mode(0o644))?)
-}
-
 fn read_receipt(package: &Path) -> Result<Option<Receipt>> {
-    let path = package.join("receipt.json");
+    let path = package.join(RECEIPT);
     match fs::read(&path) {
         Ok(bytes) => {
             let receipt = serde_json::from_slice(&bytes).with_context(|| format!("{} is damaged", path.display()))?;

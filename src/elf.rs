@@ -33,6 +33,42 @@ pub fn obstacle(file: &Path) -> Result<Option<String>> {
     Ok(missing_dependency(&text, output.status.success()))
 }
 
+/// The libraries a file loads, directly or through others, and where they are. Works for
+/// executables and libraries; returns nothing for anything else.
+pub fn libraries(file: &Path) -> Result<Vec<(String, Option<PathBuf>)>> {
+    let mut magic = [0; 4];
+    if File::open(file)?.read_exact(&mut magic).is_err() || magic != *b"\x7fELF" {
+        return Ok(Vec::new());
+    }
+    // Libraries do not say which loader they are for. If it is not that of the shell, then this
+    // fails and they are for another architecture.
+    let Some(loader) = interpreter(file)?.map_or_else(|| interpreter(Path::new("/bin/sh")), |l| Ok(Some(l)))? else {
+        return Ok(Vec::new());
+    };
+    let output =
+        Command::new(&loader).arg("--list").arg(file).env("LC_ALL", "C").env_remove("LD_LIBRARY_PATH").output();
+    let Ok(output) = output else { return Ok(Vec::new()) };
+    Ok(listed_libraries(&String::from_utf8_lossy(&[output.stderr, output.stdout].concat())))
+}
+
+fn listed_libraries(text: &str) -> Vec<(String, Option<PathBuf>)> {
+    let library = |line: &str| {
+        if let Some((_, rest)) = line.split_once("Error loading shared library ") {
+            return Some((rest.split(':').next().unwrap_or(rest).to_string(), None));
+        }
+        // glibc stops at the first one.
+        if let Some((_, rest)) = line.split_once("error while loading shared libraries: ")
+            && let Some((name, _)) = rest.split_once(": cannot open shared object file")
+        {
+            return Some((name.to_string(), None));
+        }
+        let (name, rest) = line.trim().split_once(" => ")?;
+        let path = rest.split(" (0x").next().unwrap_or(rest);
+        Some((name.to_string(), (path != "not found").then(|| path.into())))
+    };
+    text.lines().filter_map(library).collect()
+}
+
 /// Interprets the output of `ld.so --list` from glibc or musl.
 fn missing_dependency(text: &str, success: bool) -> Option<String> {
     // glibc: "./fd: /lib64/libc.so.6: version `GLIBC_2.39' not found (required by ./fd)", for
@@ -44,6 +80,11 @@ fn missing_dependency(text: &str, success: bool) -> Option<String> {
     for line in text.lines().map(str::trim) {
         // glibc: "libssl.so.1.1 => not found"
         if let Some(library) = line.strip_suffix(" => not found") {
+            return Some(format!("it needs the library {library}, which is not installed"));
+        }
+        if let Some((_, rest)) = line.split_once("error while loading shared libraries: ")
+            && let Some((library, _)) = rest.split_once(": cannot open shared object file")
+        {
             return Some(format!("it needs the library {library}, which is not installed"));
         }
         // musl: "Error loading shared library libssl.so.1.1: No such file or directory (needed by ./fd)"
@@ -111,6 +152,18 @@ mod tests {
         assert!(missing_dependency(musl, false).unwrap().contains("library libz.so.1,"));
         assert_eq!(missing_dependency("\tlibc.so.6 => /lib64/libc.so.6 (0x00007)\n", true), None);
         assert!(missing_dependency("", false).is_some());
+    }
+
+    #[test]
+    fn library_lists() {
+        let text = "\tlinux-vdso.so.1 (0x00007)\n\tlibz.so.1 => /lib64/libz.so.1 (0x00007f)\n\tliba.so.2 => not found\n\
+                    Error loading shared library libb.so: No such file or directory (needed by ./x)\n\
+                    ./x: error while loading shared libraries: libc.so.9: cannot open shared object file: No such file\n";
+        let expected =
+            [("libz.so.1", Some("/lib64/libz.so.1")), ("liba.so.2", None), ("libb.so", None), ("libc.so.9", None)];
+        assert_eq!(listed_libraries(text), expected.map(|(n, p)| (n.to_string(), p.map(PathBuf::from))));
+        assert!(!libraries(&std::env::current_exe().unwrap()).unwrap().is_empty());
+        assert!(libraries(Path::new("/etc/passwd")).unwrap().is_empty());
     }
 
     #[test]
