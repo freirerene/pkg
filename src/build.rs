@@ -170,13 +170,34 @@ impl Build<'_> {
         // This adds where everything that they link to is, also for those.
         configure.arg("-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON");
         configure.arg(option("-DCMAKE_INSTALL_PREFIX=", self.prefix)).args(&self.recipe.options);
-        if let Err(error) = run(configure) {
-            // It remembers what it did not find.
-            self.user.remove_dir(&dir)?;
-            return Err(error);
+        let configured = match run(configure) {
+            Ok(log) => log,
+            Err(error) => {
+                // It remembers what it did not find.
+                self.user.remove_dir(&dir)?;
+                return Err(error);
+            }
+        };
+        let built = run(self.tool("cmake", ["--build", "pkg-build", "--parallel", &jobs()]))
+            .and_then(|_| self.staged(self.tool("cmake", ["--install", "pkg-build"])));
+        // Newer versions go on if pkg-config finds a module, but not what that needs. That may be
+        // why building fails, so it counts as part of what went wrong, and it has to look again.
+        let complaints: Vec<&str> = configured
+            .lines()
+            .filter(|l| l.contains("', required by '") && l.trim_end().ends_with("not found"))
+            .collect();
+        match built {
+            Err(error) if !complaints.is_empty() => {
+                self.user.remove_dir(&dir)?;
+                Err(match error.downcast::<Failure>() {
+                    Ok(failure) => {
+                        Failure { log: format!("{}\n{}", complaints.join("\n"), failure.log), ..failure }.into()
+                    }
+                    Err(error) => error,
+                })
+            }
+            built => built,
         }
-        run(self.tool("cmake", ["--build", "pkg-build", "--parallel", &jobs()]))?;
-        self.staged(self.tool("cmake", ["--install", "pkg-build"]))
     }
 
     fn meson(&self) -> Result<PathBuf> {
@@ -269,6 +290,8 @@ impl Build<'_> {
 #[derive(Default)]
 pub struct Paths {
     pub prefixes: Vec<PathBuf>,
+    /// Where pkg-config finds other names for what the system has.
+    pub aliases: Option<PathBuf>,
 }
 
 impl Paths {
@@ -283,13 +306,12 @@ impl Paths {
 
     /// Makes compilers and build systems look there.
     fn apply(&self, command: &mut Command) {
-        if self.prefixes.is_empty() {
-            return;
-        }
         let libraries = self.libraries();
+        let mut pkg_config = self.dirs(&["lib/pkgconfig", "lib64/pkgconfig", "share/pkgconfig"]);
+        pkg_config.extend(self.aliases.iter().filter(|d| d.is_dir()).cloned());
         let search = [
             ("PATH", self.dirs(&["bin"])),
-            ("PKG_CONFIG_PATH", self.dirs(&["lib/pkgconfig", "lib64/pkgconfig", "share/pkgconfig"])),
+            ("PKG_CONFIG_PATH", pkg_config),
             ("CMAKE_PREFIX_PATH", self.prefixes.clone()),
             ("CPATH", self.dirs(&["include"])),
             ("LIBRARY_PATH", libraries.clone()),
@@ -369,7 +391,8 @@ fn announce(command: &Command) {
 }
 
 /// Runs a command, showing its output while keeping it.
-fn run(mut command: Command) -> Result<()> {
+/// Returns what it had to say.
+fn run(mut command: Command) -> Result<String> {
     announce(&command);
     let program = command.get_program().to_string_lossy().into_owned();
     let (reader, writer) = io::pipe()?;
@@ -381,7 +404,7 @@ fn run(mut command: Command) -> Result<()> {
     if !follow(&mut child, [(reader.into(), &mut |bytes| log.tee(bytes, io::stdout()))])?.success() {
         return Err(Failure { message: format!("{program} failed"), log: log.text() }.into());
     }
-    Ok(())
+    Ok(log.text())
 }
 
 /// The end of what a command has written.

@@ -75,6 +75,10 @@ gets them, and tries again:
    `hyprutils` than most distributions have, so that gets built from `hyprwm/hyprutils`. These come
    in their latest release, and as packages of their own that are marked as automatic.
 
+Distributions name Lua's pkg-config file differently, for example `lua5.5` on Debian and `lua` on
+Fedora. If a project asks for a name that your system does not use, `pkg` gives that name to the
+Lua you have, as long as it is the same version, for its own builds only.
+
 By default, `pkg` asks before it does either; without a terminal, it stops and says what to run.
 With `--deps auto`, or `PKG_DEPS=auto` in the environment, it goes ahead.
 

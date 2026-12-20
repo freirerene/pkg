@@ -34,6 +34,7 @@ use crate::{
     store::{Receipt, Scope, Source, Store, Use},
     supply::Supplier,
     user::{Invoker, WorkDir},
+    version::Version,
     vulns::{self, Checker, Report, Revision},
 };
 
@@ -217,7 +218,7 @@ impl<'a> Builder<'a> {
                 bin,
                 recipe: &recipe,
                 locked: dependencies.is_some(),
-                paths: Paths { prefixes },
+                paths: Paths { prefixes, aliases: Some(self.store.aliases_dir()) },
             };
             self.user.remove_dir(&output)?;
             // Some makefiles install right away, and to where it will be in the end.
@@ -506,6 +507,43 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Distributions give Lua's pkg-config file different names, such as `lua5.5`, `lua-5.5`,
+    /// `lua55` or just `lua`. If a project asks for one that this system does not have, this makes
+    /// it another name for one that it has, if that is the same version. Returns whether it did
+    /// that just now.
+    fn alias(&self, need: &Need, name: &Origin) -> Result<bool> {
+        let Some((major, minor)) = lua_version(&need.name).filter(|_| need.kind == Kind::PkgConfig) else {
+            return Ok(false);
+        };
+        let version = format!("{major}.{minor}");
+        let others = [format!("lua{version}"), format!("lua-{version}"), format!("lua{major}{minor}"), "lua".into()];
+        for other in others.iter().filter(|o| **o != need.name) {
+            let output = self.user.command("pkg-config").args(["--modversion", other]).output();
+            let Some(found) = output.ok().filter(|o| o.status.success()) else { continue };
+            let found = String::from_utf8_lossy(&found.stdout).trim().to_string();
+            if found != version && !found.starts_with(&format!("{version}.")) {
+                continue;
+            }
+            // Only for as long as it is that version.
+            let text = format!(
+                "Name: {0}\nDescription: Another name for {other}, made by pkg\nVersion: {found}\n\
+                 Requires: {other} >= {version}, {other} < {major}.{1}\n",
+                need.name,
+                minor + 1
+            );
+            let dir = self.store.aliases_dir();
+            let path = dir.join(format!("{}.pc", need.name));
+            if fs::read_to_string(&path).is_ok_and(|t| t == text) {
+                return Ok(false);
+            }
+            fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+            fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
+            println!("{name} needs {}, which this system calls {other}", need.name);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Tries to get what a failed build was missing. Returns whether that changed anything.
     fn satisfy(&mut self, needs: &[Need], name: &Origin, url: &str, search: &mut Search) -> Result<bool> {
         let list: Vec<_> = needs.iter().map(Need::to_string).collect();
@@ -513,6 +551,10 @@ impl<'a> Builder<'a> {
         let mut progress = false;
         let mut for_distro = Vec::new();
         for need in needs {
+            if self.alias(need, name)? {
+                progress = true;
+                continue;
+            }
             let key = (need.kind, need.name.clone());
             // If it comes up again, then what was tried before did not do.
             let mut step = search.steps.get(&key).copied().unwrap_or(0);
@@ -566,6 +608,10 @@ impl<'a> Builder<'a> {
             Source::Release { .. } => None,
         });
         let is_used = search.packages.contains(&origin);
+        // If the one there is new enough, a newer one would not help: something else is missing.
+        if freshness != Freshness::Any && installed.as_ref().is_some_and(|r| is_new_enough(r, need)) {
+            return Ok(false);
+        }
         let want = match (freshness, build) {
             (Freshness::Any, _) if is_used => return Ok(false),
             (Freshness::Any, Some(_)) => None,
@@ -699,6 +745,25 @@ impl<'a> Builder<'a> {
         self.known_urls.insert(url.to_string(), exists);
         exists
     }
+}
+
+/// `(5, 5)` for `lua5.5`, `lua-5.5` and `lua55`.
+fn lua_version(name: &str) -> Option<(u32, u32)> {
+    let rest = name.strip_prefix("lua")?;
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    let (major, minor) = match rest.split_once('.') {
+        Some(parts) => parts,
+        None if rest.len() == 2 => rest.split_at(1),
+        None => return None,
+    };
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// Whether the build that is installed has at least the version that is needed.
+fn is_new_enough(receipt: &Receipt, need: &Need) -> bool {
+    let Source::Build { tag: Some(tag), .. } = &receipt.source else { return false };
+    let wanted = need.minimum.as_deref().and_then(Version::parse);
+    Version::from_tag(tag).zip(wanted).is_some_and(|(have, wanted)| have >= wanted)
 }
 
 /// The part of a URL that projects of the same owner share.

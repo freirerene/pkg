@@ -85,6 +85,12 @@ fn between<'a>(text: &'a str, before: &str, after: &str) -> Option<&'a str> {
     rest.split_once(after).map(|(found, _)| found)
 }
 
+/// `("x", "y")` for "Package 'x', required by 'y', not found".
+fn required_by(line: &str) -> Option<(&str, &str)> {
+    let (name, rest) = between(line, "Package '", " not found")?.split_once("', required by '")?;
+    Some((name, rest.trim_end_matches(',').trim_end_matches('\'')))
+}
+
 /// Finds out what is missing from the output of a build that failed. Projects also look for
 /// things that they can do without, so this only goes by what is part of an error.
 pub fn parse(log: &str) -> Vec<Need> {
@@ -98,21 +104,43 @@ pub fn parse(log: &str) -> Vec<Need> {
         use_optional |= error.contains("A required package was not found");
         needs.extend(in_cmake_error(&error));
     }
+    // The module that CMake is checking on its own, while pkg-config says what is wrong with it.
+    let mut checking: Option<String> = None;
+    // Modules that are there, with what they need and is not.
+    let mut deeper: Vec<(String, Need)> = Vec::new();
     for line in log.lines().map(str::trim) {
+        if let Some(spec) = between(line, "Checking for module '", "'") {
+            checking = Some(Need::with_version(Kind::PkgConfig, spec).name);
+        } else if line.starts_with("-- ") && !line.starts_with("--  ") {
+            checking = None;
+        }
         needs.extend(in_line(line));
         optional.extend(in_pkg_config_line(line));
         // What a dependency needs is never optional.
-        if let Some((name, _)) = between(line, "Package '", "' not found").and_then(|t| t.split_once("', required by"))
-        {
+        if let Some((name, by)) = required_by(line) {
             needs.push(Need::new(Kind::PkgConfig, name));
-        } else if let Some(name) = between(line, "Package '", "', required by").filter(|_| line.ends_with("not found"))
-        {
-            needs.push(Need::new(Kind::PkgConfig, name));
+            if by != "virtual:world" {
+                deeper.push((by.to_string(), Need::new(Kind::PkgConfig, name)));
+            }
+        }
+        let requirement = between(line, "Package dependency requirement '", "' could not be satisfied")
+            .or_else(|| between(line, "Requested '", "' but version"));
+        if let (Some(module), Some(requirement)) = (&checking, requirement) {
+            let need = Need::with_version(Kind::PkgConfig, requirement);
+            if need.name != *module {
+                deeper.push((module.clone(), need));
+            }
         }
     }
     if use_optional {
         needs.extend(optional);
     }
+    // A module that is there, but needs another that is not: only that one is missing.
+    let needs = needs.into_iter().flat_map(|need| {
+        let instead = deeper.iter().filter(|(module, _)| need.kind == Kind::PkgConfig && *module == need.name);
+        let instead: Vec<Need> = instead.map(|(_, n)| n.clone()).collect();
+        if instead.is_empty() { vec![need] } else { instead }
+    });
 
     let mut unique: Vec<Need> = Vec::new();
     for need in needs.into_iter().filter(Need::is_plausible) {
@@ -317,6 +345,38 @@ mod tests {
 
     fn found(log: &str) -> Vec<String> {
         parse(log).iter().map(|n| format!("{:?} {n}", n.kind)).collect()
+    }
+
+    #[test]
+    fn what_is_there_but_needs_more() {
+        // As CMake's pkg-config module and pkgconf say it.
+        let error = "CMake Error at /usr/share/cmake/Modules/FindPkgConfig.cmake:1093 (message):\n\
+                     \x20 The following required packages were not found:\n\n\
+                     \x20  - hyprtoolkit-lua>=0.1.0\n\n\
+                     Call Stack (most recent call first):\n  CMakeLists.txt:172 (pkg_check_modules)\n\n";
+        let log = format!(
+            "-- Checking for module 'hyprtoolkit-lua>=0.1.0'\n\
+             --   Package 'lua5.5', required by 'hyprtoolkit-lua', not found\n{error}"
+        );
+        assert_eq!(found(&log), ["PkgConfig lua5.5"]);
+        let log = format!(
+            "-- Checking for module 'hyprtoolkit-lua>=0.1.0'\n\
+             --   Package dependency requirement 'hyprtoolkit >= 0.6' could not be satisfied.\n\
+             Package 'hyprtoolkit' has version '0.5.0', required version is '>= 0.6'\n{error}"
+        );
+        assert_eq!(found(&log), ["PkgConfig hyprtoolkit >= 0.6"]);
+        // With the old pkg-config, and when it is about the module itself.
+        let log = format!(
+            "-- Checking for module 'hyprtoolkit-lua>=0.1.0'\n\
+             --   Requested 'hyprtoolkit-lua >= 0.1.0' but version of hyprtoolkit-lua is 0.0.9\n{error}"
+        );
+        assert_eq!(found(&log), ["PkgConfig hyprtoolkit-lua >= 0.1.0"]);
+        // Which of several it was about is not known.
+        let log = format!(
+            "-- Checking for modules 'hyprtoolkit-lua>=0.1.0;other'\n\
+             --   Package dependency requirement 'hyprtoolkit >= 0.6' could not be satisfied.\n{error}"
+        );
+        assert_eq!(found(&log), ["PkgConfig hyprtoolkit-lua >= 0.1.0"]);
     }
 
     #[test]

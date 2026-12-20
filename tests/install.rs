@@ -2025,3 +2025,48 @@ fn libraries_of_the_system_and_ours_do_not_mix() {
     let info = pkg(&["info", "--json", "graphics"]);
     assert!(info.contains("src/utils") && !info.contains("src/lang"), "{info}");
 }
+
+#[test]
+fn lua_by_another_name() {
+    let w = World::new();
+    if Command::new("cmake").arg("--version").output().is_err() {
+        eprintln!("skipped: cmake is not installed");
+        return;
+    }
+    // The system calls it `lua`, but the library asks for `lua5.5`, as `hyprwm/hyprtoolkit-lua` does.
+    let system = w.outside.path().join("lib/pkgconfig");
+    fs::create_dir_all(&system).unwrap();
+    fs::write(system.join("lua.pc"), "Name: lua\nDescription: x\nVersion: 5.5.1\nLibs:\nCflags:\n").unwrap();
+    let library = w.repo("src/luabind");
+    commit_cmake_library(&library, "luabind", "0.1.0", &[], &[]);
+    let pc = fs::read_to_string(library.dir.join("x.pc.in")).unwrap();
+    library.write("x.pc.in", &pc.replace("Requires: \n", "Requires: lua5.5\n"));
+    library.commit();
+    library.git(&["tag", "-f", "v0.1.0"]);
+    let app = w.repo("src/app");
+    app.write("app.c", "#include <stdio.h>\nint luabind(void);\nint main(void) { printf(\"%d\\n\", luabind()); }\n");
+    app.write(
+        "CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.19)\nproject(app C)\nfind_package(PkgConfig REQUIRED)\n\
+         pkg_check_modules(d REQUIRED IMPORTED_TARGET luabind>=0.1.0)\nadd_executable(app app.c)\n\
+         target_link_libraries(app PRIVATE PkgConfig::d)\ninstall(TARGETS app)\n",
+    );
+    app.commit();
+
+    let (success, text) =
+        w.pkg_with(&["install", app.path(), "--deps=auto"], &[("PKG_CONFIG_PATH", system.to_str().unwrap())]);
+    assert!(success, "{text}");
+    assert!(text.contains("needs lua5.5, which this system calls lua"), "{text}");
+    assert_eq!(text.matches("/src/luabind v0.1.0: building\n").count(), 1, "{text}");
+    assert_eq!(w.run("app"), "1");
+
+    // Only as long as it is the same version.
+    let aliases = w.store().join("pkgconfig");
+    let exists = || {
+        let path = std::env::join_paths([&aliases, &system]).unwrap();
+        Command::new("pkg-config").args(["--exists", "lua5.5"]).env("PKG_CONFIG_PATH", path).status().unwrap().success()
+    };
+    assert!(exists());
+    fs::write(system.join("lua.pc"), "Name: lua\nDescription: x\nVersion: 5.6.0\nLibs:\nCflags:\n").unwrap();
+    assert!(!exists());
+}

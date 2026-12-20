@@ -269,6 +269,11 @@ impl Store {
         &self.root
     }
 
+    /// Where pkg-config files are that give what the system has the names that projects use.
+    pub fn aliases_dir(&self) -> PathBuf {
+        self.root.join("pkgconfig")
+    }
+
     /// A name for a new build.
     pub fn new_build_id(&self, origin: &Origin, version: &str) -> String {
         let safe = |c: char| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' };
