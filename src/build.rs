@@ -154,14 +154,21 @@ impl Build<'_> {
     fn cmake(&self) -> Result<PathBuf> {
         let dir = self.source.join("pkg-build");
         let mut configure = self.tool("cmake", ["-S", ".", "-B", "pkg-build", "-DCMAKE_BUILD_TYPE=Release"]);
-        // CMake replaces what linker flags say about where libraries are, so it gets that separately.
-        match self.recipe.env.get("LDFLAGS").map(OsString::from).or_else(|| env::var_os("LDFLAGS")) {
-            Some(flags) => configure.env("LDFLAGS", flags),
-            None => configure.env_remove("LDFLAGS"),
-        };
+        // CMake replaces what linker flags say about where libraries are, and takes the directories
+        // that the compiler gets from LIBRARY_PATH for its own, which it never adds to where
+        // programs look. So it gets our directories separately, and only builds use them that way.
+        for variable in ["LDFLAGS", "LIBRARY_PATH"] {
+            match self.recipe.env.get(variable).map(OsString::from).or_else(|| env::var_os(variable)) {
+                Some(value) => configure.env(variable, value),
+                None => configure.env_remove(variable),
+            };
+        }
         let libraries = self.paths.libraries();
         let libraries = libraries.iter().map(|d| format!(";{}", d.display())).collect::<String>();
         configure.arg("-DCMAKE_INSTALL_LIBDIR=lib").arg(format!("-DCMAKE_INSTALL_RPATH=$ORIGIN/../lib{libraries}"));
+        // Some projects replace that for some of their programs, as `hyprwm/hyprtoolkit-lua` does.
+        // This adds where everything that they link to is, also for those.
+        configure.arg("-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON");
         configure.arg(option("-DCMAKE_INSTALL_PREFIX=", self.prefix)).args(&self.recipe.options);
         if let Err(error) = run(configure) {
             // It remembers what it did not find.

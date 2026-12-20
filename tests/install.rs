@@ -1810,3 +1810,218 @@ fn moving_to_another_machine() {
     fs::write(&file, "{}").unwrap();
     assert!(other.fails(&["import", file.to_str().unwrap()]).contains("not from `pkg export`"));
 }
+
+#[test]
+fn cmake_projects_that_choose_where_their_programs_look() {
+    if Command::new("cmake").arg("--version").output().is_err() {
+        eprintln!("skipped: cmake is not installed");
+        return;
+    }
+    let w = World::new();
+    let [app, one, two] = ["src/app", "src/one", "src/two"].map(|name| w.repo(name));
+    // Libraries that say in a pkg-config file what they need, as `hyprwm/hyprtoolkit` does.
+    for (repo, name, uses) in [(&two, "two", ""), (&one, "one", "two")] {
+        repo.commit_library(name, 1, if uses.is_empty() { 2 } else { 10 }, (!uses.is_empty()).then_some(uses));
+        let makefile = fs::read_to_string(repo.dir.join("Makefile")).unwrap();
+        // Written while building, as that is when the prefix is the one where it ends up.
+        repo.write(
+            "Makefile",
+            &format!(
+                "all: lib{name}.so.1 {name}.pc\n{name}.pc:\n\tprintf 'prefix=$(PREFIX)\\nName: {name}\\n\
+                 Description: x\\nVersion: 1\\nRequires: {uses}\\nLibs: -L$${{prefix}}/lib -l{name}\\n\
+                 Cflags: -I$${{prefix}}/include\\n' > $@\n{makefile}\tmkdir -p $(PREFIX)/lib/pkgconfig\n\
+                 \tcp {name}.pc $(PREFIX)/lib/pkgconfig/\n"
+            ),
+        );
+        repo.commit();
+    }
+    // And a program that only looks next to itself, as the one of `hyprwm/hyprtoolkit-lua` does.
+    app.write("app.c", "#include <stdio.h>\n#include <one.h>\nint main(void) { printf(\"%d\\n\", one()); }\n");
+    app.write(
+        "CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.19)\nproject(app C)\nfind_package(PkgConfig REQUIRED)\n\
+         pkg_check_modules(ONE REQUIRED IMPORTED_TARGET one)\nadd_executable(app app.c)\n\
+         target_link_libraries(app PRIVATE PkgConfig::ONE)\n\
+         set_target_properties(app PROPERTIES INSTALL_RPATH \"$ORIGIN/../lib\")\ninstall(TARGETS app)\n",
+    );
+    app.commit();
+    w.ok(&["install", app.path(), "--deps=auto"]);
+    assert_eq!(w.run("app"), "12");
+    assert!(w.ok(&["check"]).contains("3 packages checked"));
+}
+
+/// Commits a library built with CMake that finds others with pkg-config, as the projects of
+/// `hyprwm` do, and tags it. `public` and `private` are as in its pkg-config file.
+fn commit_cmake_library(repo: &Repo, name: &str, version: &str, public: &[&str], private: &[&str]) {
+    let symbol = name.replace('-', "_");
+    // Each of them has a new one for every version that is not a fix.
+    let soversion = version.split('.').nth(1).unwrap();
+    let uses: Vec<String> =
+        public.iter().chain(private).map(|r| r.split(' ').next().unwrap().replace('-', "_")).collect();
+    let include: String = uses.iter().map(|u| format!("int {u}(void);\n")).collect();
+    let sum: String = uses.iter().map(|u| format!(" + {u}()")).collect();
+    repo.write(&format!("{name}.h"), &format!("int {symbol}(void);\n"));
+    repo.write(&format!("{name}.c"), &format!("{include}int {symbol}(void) {{ return 1{sum}; }}\n"));
+    let all: Vec<String> = public.iter().chain(private).map(|r| format!("\"{r}\"")).collect();
+    let find = if all.is_empty() {
+        String::new()
+    } else {
+        format!("pkg_check_modules(deps REQUIRED IMPORTED_TARGET {})\n", all.join(" "))
+    };
+    let link = if all.is_empty() { "" } else { "target_link_libraries(x PRIVATE PkgConfig::deps)\n" };
+    repo.write(
+        "CMakeLists.txt",
+        &format!(
+            "cmake_minimum_required(VERSION 3.19)\nproject({symbol} C)\nfind_package(PkgConfig REQUIRED)\n{find}\
+             add_library(x SHARED {name}.c)\nset_target_properties(x PROPERTIES OUTPUT_NAME {name} SOVERSION {soversion})\n\
+             {link}configure_file(x.pc.in {name}.pc @ONLY)\ninstall(TARGETS x)\n\
+             install(FILES {name}.h DESTINATION include)\n\
+             install(FILES ${{CMAKE_BINARY_DIR}}/{name}.pc DESTINATION lib/pkgconfig)\n"
+        ),
+    );
+    repo.write(
+        "x.pc.in",
+        &format!(
+            "prefix=@CMAKE_INSTALL_PREFIX@\nName: {name}\nDescription: x\nVersion: {version}\n\
+             Requires: {}\nRequires.private: {}\nLibs: -L${{prefix}}/lib -l{name}\nCflags: -I${{prefix}}/include\n",
+            public.join(", "),
+            private.join(", ")
+        ),
+    );
+    repo.commit();
+    repo.git(&["tag", &format!("v{version}")]);
+    // The default branch has moved on since.
+    repo.write("NEWS", "more\n");
+    repo.commit();
+}
+
+/// Libraries that depend on each other as Hyprland's do, with their versions and requirements, and
+/// a program that needs them as Hyprland's default branch does. Skipped without CMake.
+fn hyprland_family(w: &World) -> Option<Repo> {
+    if Command::new("cmake").arg("--version").output().is_err() {
+        eprintln!("skipped: cmake is not installed");
+        return None;
+    }
+    for (name, version, public, private) in FAMILY {
+        commit_cmake_library(&w.repo(&format!("src/{name}")), name, version, public, private);
+    }
+    let app = w.repo("src/land");
+    let needs =
+        ["aqua>=0.15.0", "cursor>=0.1.7", "utils>=0.14.3", "graphics>=0.5.1", "toolkit>=0.6.0", "toolkit-lua>=0.1.0"];
+    let find: String = needs
+        .iter()
+        .enumerate()
+        .map(|(i, n)| format!("pkg_check_modules(d{i} REQUIRED IMPORTED_TARGET {n})\n"))
+        .collect();
+    let link: String = (0..needs.len()).map(|i| format!(" PkgConfig::d{i}")).collect();
+    app.write(
+        "land.c",
+        "#include <stdio.h>\nint toolkit_lua(void);\nint main(void) { printf(\"%d\\n\", toolkit_lua()); }\n",
+    );
+    app.write(
+        "CMakeLists.txt",
+        &format!(
+            "cmake_minimum_required(VERSION 3.19)\nproject(land C)\nfind_package(PkgConfig REQUIRED)\n{find}\
+             add_executable(land land.c)\ntarget_link_libraries(land PRIVATE{link})\ninstall(TARGETS land)\n"
+        ),
+    );
+    app.commit();
+    Some(app)
+}
+
+type Library = (&'static str, &'static str, &'static [&'static str], &'static [&'static str]);
+
+const FAMILY: [Library; 7] = [
+    ("utils", "0.14.5", &[], &[]),
+    ("lang", "0.6.8", &["utils >= 0.7.1"], &[]),
+    ("aqua", "0.16.0", &["utils >= 0.10.2"], &[]),
+    ("graphics", "0.8.0", &["utils"], &[]),
+    ("cursor", "0.1.14", &[], &["lang >= 0.4.2"]),
+    ("toolkit", "0.8.0", &["aqua >= 0.10.0", "graphics >= 0.8.0", "utils >= 0.14.2"], &["lang >= 0.6.0"]),
+    ("toolkit-lua", "0.1.0", &["toolkit"], &[]),
+];
+
+/// How often each library of the family got built.
+fn family_builds(text: &str) -> Vec<(&'static str, usize)> {
+    let builds = |name: &str| {
+        let start = format!("/src/{name} ");
+        text.lines().filter(|l| l.contains(&start) && l.ends_with(": building")).count()
+    };
+    FAMILY.iter().map(|(name, ..)| (*name, builds(name))).collect()
+}
+
+#[test]
+fn a_family_of_libraries_is_built_once() {
+    let w = World::new();
+    let Some(app) = hyprland_family(&w) else { return };
+    // The first time, one of them cannot be built.
+    let lua = Repo { dir: w.home.path().join("src/toolkit-lua") };
+    let release = |code: &str| {
+        lua.git(&["tag", "-d", "v0.1.0"]);
+        lua.write("toolkit-lua.c", code);
+        lua.commit();
+        lua.git(&["tag", "v0.1.0"]);
+    };
+    release("broken");
+    let text = w.fails(&["install", app.path(), "--deps=auto"]);
+    assert!(family_builds(&text).iter().all(|(_, count)| *count == 1), "{text}");
+    release("int toolkit(void);\nint toolkit_lua(void) { return 1 + toolkit(); }\n");
+    let text = w.ok(&["install", app.path(), "--deps=auto"]);
+    let built: Vec<_> = family_builds(&text).into_iter().filter(|(_, count)| *count > 0).collect();
+    assert_eq!(built, [("toolkit-lua", 1)], "{text}");
+    assert_eq!(w.run("land"), "9");
+    assert!(w.ok(&["check"]).contains("8 packages checked"));
+}
+
+#[test]
+fn libraries_of_the_system_and_ours_do_not_mix() {
+    let w = World::new();
+    let Some(app) = hyprland_family(&w) else { return };
+    // Older versions, as a distribution has them.
+    let outside = w.outside.path();
+    let older: [Library; 4] = [
+        ("utils", "0.7.1", &[], &[]),
+        ("lang", "0.6.4", &["utils >= 0.7.1"], &[]),
+        ("graphics", "0.1.5", &["utils"], &[]),
+        ("cursor", "0.1.11", &[], &["lang >= 0.4.2"]),
+    ];
+    let pc_path = outside.join("lib/pkgconfig");
+    let ldflags = format!("-Wl,-rpath,{}", outside.join("lib").display());
+    for (name, version, public, private) in older {
+        let repo = w.repo(&format!("distro/{name}"));
+        commit_cmake_library(&repo, name, version, public, private);
+        repo.git(&["checkout", "-q", &format!("v{version}")]);
+        let cmake = |args: &[&str]| {
+            let mut command = Command::new("cmake");
+            command.current_dir(&repo.dir).args(args).env("PKG_CONFIG_PATH", &pc_path).env("LDFLAGS", &ldflags);
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        let prefix = format!("-DCMAKE_INSTALL_PREFIX={}", outside.display());
+        cmake(&["-S", ".", "-B", "b", &prefix, "-DCMAKE_INSTALL_LIBDIR=lib"]);
+        cmake(&["--build", "b"]);
+        cmake(&["--install", "b"]);
+    }
+    // Found after those of the store, as if they were in /usr/lib.
+    let env = [("PKG_CONFIG_PATH", pc_path.to_str().unwrap()), ("LDFLAGS", "")];
+    let pkg = |args: &[&str]| {
+        let (success, text) = w.pkg_with(args, &env);
+        assert!(success, "pkg {args:?} failed: {text}");
+        text
+    };
+    // Installed before there was a reason to have our own utils, so it got the older one.
+    pkg(&["install", &w.home.path().join("src/graphics").to_string_lossy()]);
+
+    let text = pkg(&["install", app.path(), "--deps=auto"]);
+    assert!(
+        text.contains("graphics: rebuilding, because it uses an older copy of a library from the system"),
+        "{text}"
+    );
+    let counts = family_builds(&text);
+    assert!(counts.iter().all(|(_, count)| *count == 1), "{counts:?}\n{text}");
+    assert_eq!(w.run("land"), "9");
+    assert!(pkg(&["check"]).contains("8 packages checked"));
+    // Those that are ours only use ours.
+    let info = pkg(&["info", "--json", "graphics"]);
+    assert!(info.contains("src/utils") && !info.contains("src/lang"), "{info}");
+}

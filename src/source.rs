@@ -88,6 +88,8 @@ pub struct Target<'a> {
 #[derive(Default)]
 struct Search {
     packages: Vec<Origin>,
+    /// Those of `packages` that only come from `shadowed_siblings`.
+    seeds: Vec<Origin>,
     steps: HashMap<(Kind, String), u8>,
 }
 
@@ -184,13 +186,20 @@ impl<'a> Builder<'a> {
         self.supplier.provide_programs(recipe.runtime.iter().chain(target.runtime), &name)?;
         let mut search = Search::default();
         self.satisfy_recipe(&recipe, &name, &mut search)?;
+        for origin in self.shadowed_siblings(&name, &url)? {
+            if !search.packages.contains(&origin) {
+                search.packages.push(origin.clone());
+                search.seeds.push(origin);
+            }
+        }
         println!("{name} {version}: building");
         if dependencies.is_none() && dir.join("Cargo.toml").exists() {
             println!("{name} has no Cargo.lock, so its dependencies get checked after building");
         }
 
         let mut before: Option<Vec<Use>> = None;
-        let (uses, binaries, shared) = loop {
+        let mut rebuilt = HashSet::new();
+        let (mut uses, binaries, shared, loaded) = loop {
             let uses = self.closure(&search.packages)?;
             // What has been compiled so far may be for another version of a library.
             if before.is_some_and(|b| b != uses) {
@@ -253,7 +262,7 @@ impl<'a> Builder<'a> {
             self.store.place(files, &name, &build_id)?;
 
             let links = links::inspect(&prefix, self.store.root())?;
-            let Some(problem) = links.problem() else { break (uses, binaries, shared) };
+            let Some(problem) = links.problem() else { break (uses, binaries, shared, links.loaded) };
             self.store.discard(&name, &build_id);
             let through: Vec<_> = links.clashes.iter().flat_map(|c| &c.through).collect();
             let mut is_solved = false;
@@ -261,11 +270,37 @@ impl<'a> Builder<'a> {
                 let need = Need::new(Kind::PkgConfig, library.trim_start_matches("lib"));
                 is_solved |= self.use_project(&need, &name, &url, &mut search, Freshness::Any)?;
             }
+            // Ours, but made with what the system has. Built again, they use ours instead.
+            let brought_by: BTreeSet<_> = links.clashes.iter().flat_map(|c| &c.brought_by).collect();
+            for path in brought_by {
+                let Some(used) = uses.iter().find(|u| path.starts_with(self.store.files_dir(&u.origin, &u.build)))
+                else {
+                    continue;
+                };
+                if !rebuilt.insert(used.origin.clone()) {
+                    continue;
+                }
+                let receipt =
+                    self.store.receipt(&used.origin)?.with_context(|| format!("{} has disappeared", used.origin))?;
+                println!("{}: rebuilding, because it uses an older copy of a library from the system", used.origin);
+                self.rebuild(&receipt).with_context(|| format!("cannot rebuild {}", used.origin))?;
+                is_solved = true;
+            }
             if !is_solved {
                 bail!("it was built, but will not work: {problem}");
             }
             println!("{name}: {problem}; building again with a matching one");
         };
+        // Those that it was only given in case it needed them, and does not.
+        let is_loaded = |origin: &Origin| {
+            let used = uses.iter().find(|u| u.origin == *origin);
+            used.is_some_and(|u| loaded.iter().any(|p| p.starts_with(self.store.files_dir(&u.origin, &u.build))))
+        };
+        let unneeded: Vec<&Origin> = search.seeds.iter().filter(|s| !is_loaded(s)).collect();
+        if !unneeded.is_empty() {
+            let packages: Vec<Origin> = search.packages.iter().filter(|p| !unneeded.contains(p)).cloned().collect();
+            uses = self.closure(&packages)?;
+        }
 
         let dependencies = match dependencies {
             Some(dependencies) => dependencies,
@@ -523,6 +558,8 @@ impl<'a> Builder<'a> {
         freshness: Freshness,
     ) -> Result<bool> {
         let Some((origin, clone_url)) = self.find_project(need, name, url)? else { return Ok(false) };
+        // Now it is needed for sure.
+        search.seeds.retain(|s| *s != origin);
         let installed = self.store.receipt(&origin)?;
         let build = installed.as_ref().and_then(|r| match &r.source {
             Source::Build { commit, latest_tag, .. } => Some((r, commit, *latest_tag)),
@@ -588,6 +625,43 @@ impl<'a> Builder<'a> {
             })
         };
         build(self).map(drop).with_context(|| format!("cannot build {origin}"))
+    }
+
+    /// Our builds of other projects of the same owner, if the system has another copy of a library
+    /// that one of them has. Builds get these from the start, as they could otherwise take what
+    /// the system has and the rest ours, and then load both.
+    fn shadowed_siblings(&self, name: &Origin, url: &str) -> Result<Vec<Origin>> {
+        let mut found = Vec::new();
+        for receipt in self.store.list()? {
+            let Source::Build { url: other, .. } = &receipt.source else { continue };
+            let origin = &receipt.origin;
+            // Not those that are on their way, or that need this one.
+            if parent(other) != parent(url)
+                || origin.is_same(name)
+                || self.stack.iter().any(|o| o.is_same(origin))
+                || receipt.uses.iter().any(|u| u.origin.is_same(name))
+            {
+                continue;
+            }
+            let files = self.store.files_dir(origin, &receipt.build);
+            let dirs = ["lib/pkgconfig", "lib64/pkgconfig", "share/pkgconfig"].map(|d| files.join(d));
+            let entries = dirs.iter().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten();
+            let modules: Vec<String> = entries
+                .filter_map(|e| {
+                    let path = e.path();
+                    let module = path.file_stem()?.to_str()?;
+                    (path.extension()? == "pc" && !module.starts_with('-')).then(|| module.to_string())
+                })
+                .collect();
+            let elsewhere = |module: &String| {
+                let status = self.user.command("pkg-config").args(["--exists", module]).status();
+                status.is_ok_and(|s| s.success())
+            };
+            if modules.iter().any(elsewhere) {
+                found.push(origin.clone());
+            }
+        }
+        Ok(found)
     }
 
     /// Looks for a repository next to that of `name`.
