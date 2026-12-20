@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::Result;
 
-use crate::elf;
+use crate::elf::Loader;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Links {
@@ -31,8 +31,9 @@ pub fn inspect(dir: &Path, store: &Path) -> Result<Links> {
     collect(dir, &mut files)?;
     let names: BTreeSet<String> = files.iter().map(|f| file_name(f)).collect();
     let mut links = Links::default();
+    let loader = Loader::new();
     for file in &files {
-        let libraries = elf::libraries(file)?;
+        let libraries = loader.libraries(file);
         for (name, path) in &libraries {
             // Plugins rely on the program that loads them to have loaded the rest of the package.
             if path.is_none() && !names.contains(name) {
@@ -48,9 +49,7 @@ pub fn inspect(dir: &Path, store: &Path) -> Result<Links> {
             let (Some(a), Some(b)) = (&other.1, &library.1) else { continue };
             let outside = libraries.iter().filter_map(|(n, p)| Some((n, p.as_ref()?)));
             let outside = outside.filter(|(n, p)| !p.starts_with(store) && **n != other.0 && **n != library.0);
-            let brings = |path: &Path| {
-                elf::libraries(path).unwrap_or_default().iter().any(|(n, _)| *n == other.0 || *n == library.0)
-            };
+            let brings = |path: &Path| loader.libraries(path).iter().any(|(n, _)| *n == other.0 || *n == library.0);
             let through = outside.filter(|(_, p)| brings(p)).map(|(n, _)| stem(n).to_string()).collect();
             links.clashes.insert(Clash { versions: [a.clone(), b.clone()], through });
         }

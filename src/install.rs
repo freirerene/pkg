@@ -4,20 +4,27 @@ use std::{
     cmp::Reverse,
     collections::{BTreeSet, HashSet},
     env,
-    path::{Path, PathBuf},
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context as _, Result, bail};
+use tempfile::TempDir;
 
 use crate::{
     ask, asset,
     desktop::{self, Shared},
     distro::Manager,
-    elf, extract,
+    elf::Loader,
+    embedded, extract,
     forge::{self, Asset, Client, Release},
     git::{self, Want},
     links,
+    lockfile::Dependency,
     platform::Platform,
     recipe::{self, Choices},
     source::{Builder, Target, warn_about_shadows},
@@ -29,53 +36,91 @@ use crate::{
     vulns::{self, Checker, Report, Revision},
 };
 
+/// What goes for everything that a command does.
+#[derive(Debug, Clone, Copy)]
+pub struct Policy {
+    pub allow_vulnerable: bool,
+    /// Whether to get what is missing without asking.
+    pub auto: bool,
+    /// How many days a release has to be out before it gets installed.
+    pub min_age: u64,
+    /// Whether to keep builds away from the user's files.
+    pub sandbox: bool,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
     pub build: bool,
     pub force: bool,
-    pub allow_vulnerable: bool,
     pub asset: Option<String>,
+    /// The version in the name of the asset, if that is from another one.
+    pub asset_version: Option<String>,
+    pub tag_prefix: Option<String>,
+    pub key: Option<String>,
     pub bin: Vec<String>,
-    pub recipe: Option<PathBuf>,
-    pub build_options: Vec<String>,
+    pub choices: Choices,
     /// Programs that it needs to run, besides those that the project lists.
     pub runtime: Vec<String>,
-    /// Whether to get what is missing without asking.
-    pub auto: bool,
 }
 
-pub fn install(packages: &[String], scope: Scope, options: &InstallOptions) -> Result<()> {
-    let is_specific = options.asset.is_some()
-        || !options.bin.is_empty()
-        || options.recipe.is_some()
-        || !options.build_options.is_empty()
-        || !options.runtime.is_empty();
-    if packages.len() > 1 && is_specific {
-        bail!("--asset, --bin, --option, --recipe and --runtime only work when installing a single package");
+impl InstallOptions {
+    fn is_specific(&self) -> bool {
+        let for_releases = self.asset.is_some() || self.tag_prefix.is_some() || self.key.is_some();
+        for_releases || !self.bin.is_empty() || self.choices != Choices::default() || !self.runtime.is_empty()
+    }
+}
+
+/// What most steps need.
+struct Context<'a> {
+    store: &'a Store,
+    client: &'a Client,
+    supplier: &'a Supplier<'a>,
+    policy: Policy,
+}
+
+pub fn install(packages: &[String], scope: Scope, options: &InstallOptions, policy: Policy) -> Result<()> {
+    if packages.len() > 1 && options.is_specific() {
+        bail!(
+            "--asset, --bin, --key, --option, --recipe, --runtime and --tags only work when installing a single package"
+        );
     }
     recipe::check_programs(&options.runtime)?;
-    let choices = Choices::new(options.recipe.as_deref(), &options.build_options)?;
-    let specs = packages.iter().map(|p| Spec::parse(p)).collect::<Result<Vec<_>>>()?;
+    let wishes = packages.iter().map(|p| Ok((Spec::parse(p)?, options.clone()))).collect::<Result<Vec<_>>>()?;
+    install_all(&wishes, scope, policy)
+}
+
+pub fn install_all(wishes: &[(Spec, InstallOptions)], scope: Scope, policy: Policy) -> Result<()> {
     let store = Store::open(scope)?;
     let _lock = store.lock()?;
     let client = Client::from_env();
-    let supplier = Supplier::new(&store, options.auto);
+    let supplier = Supplier::new(&store, policy.auto);
+    let context = Context { store: &store, client: &client, supplier: &supplier, policy };
     let mut builder = None;
-    for spec in &specs {
+    let mut errors = Vec::new();
+    for (spec, options) in wishes {
+        store.drop_damaged(&spec.origin)?;
         let result = match &spec.origin {
-            Origin::Forge { host, path } if !options.build => {
-                install_release(spec, *host, path, options, &store, &client, &supplier)
-            }
+            Origin::Forge { host, path } if !options.build => install_release(spec, *host, path, options, &context),
             _ => match &mut builder {
-                Some(builder) => install_source(spec, options, &choices, &store, &supplier, builder),
-                None => Builder::new(&store, &client, &supplier, options.allow_vulnerable)
-                    .and_then(|new| install_source(spec, options, &choices, &store, &supplier, builder.insert(new))),
+                Some(builder) => install_source(spec, options, &context, builder),
+                None => Builder::new(&store, &client, &supplier, policy)
+                    .and_then(|new| install_source(spec, options, &context, builder.insert(new))),
             },
         };
-        result.with_context(|| format!("cannot install {spec}"))?;
+        if let Err(error) = result.with_context(|| format!("cannot install {spec}")) {
+            if wishes.len() > 1 {
+                eprintln!("error: {}", describe(&error));
+            }
+            errors.push(error);
+        }
     }
-    if let Some(mut builder) = builder
-        && builder.rebuild_outdated(&HashSet::new())? > 0
-    {
+    let not_rebuilt = builder.map_or(Ok(0), |mut b| b.rebuild_outdated(&HashSet::new()))?;
+    match errors.len() {
+        0 => {}
+        1 if wishes.len() == 1 => return Err(errors.remove(0)),
+        n => bail!("{n} of {} packages could not be installed", wishes.len()),
+    }
+    if not_rebuilt > 0 {
         bail!("it is installed, but not everything that uses it could be rebuilt");
     }
 
@@ -86,46 +131,94 @@ pub fn install(packages: &[String], scope: Scope, options: &InstallOptions) -> R
     Ok(())
 }
 
-fn install_release(
-    spec: &Spec,
-    host: Host,
-    path: &str,
-    options: &InstallOptions,
-    store: &Store,
-    client: &Client,
-    supplier: &Supplier,
-) -> Result<()> {
-    let release = client.release(host, path, spec.reference.as_deref())?;
-    let tag = release.tag_name.as_str();
-    let report = Checker::new(client, &spec.origin).check(Revision::Release { tag });
-    report.print(&format!("{spec} {tag}"));
+/// An error in a form that is safe to print. Parts of it may come from the internet.
+pub fn describe(error: &anyhow::Error) -> String {
+    format!("{error:#}").chars().map(|c| if c.is_control() && c != '\n' { ' ' } else { c }).collect()
+}
 
+/// A release that could be installed, and what is known about it.
+struct Candidate<'a> {
+    host: Host,
+    release: Release,
+    checker: Checker<'a>,
+    report: Report,
+}
+
+impl<'a> Candidate<'a> {
+    fn new(host: Host, release: Release, checker: Checker<'a>) -> Self {
+        let report = checker.check(Revision::Release { tag: &release.tag_name, dependencies: &[] });
+        Candidate { host, release, checker, report }
+    }
+
+    /// For how many more days to wait until enough others have had a look at it.
+    fn days_to_wait(&self, policy: Policy) -> Option<u64> {
+        let age = self.release.days_old().filter(|_| policy.min_age > 0)?;
+        policy.min_age.checked_sub(age).filter(|&days| days > 0)
+    }
+}
+
+fn install_release(spec: &Spec, host: Host, path: &str, options: &InstallOptions, context: &Context) -> Result<()> {
+    let &Context { store, client, supplier, policy } = context;
+    // These stay until the package is removed. Dropping them should not happen by accident.
+    let installed = store.receipt(&spec.origin)?;
+    let before = installed.as_ref().filter(|r| matches!(r.source, Source::Release { .. }));
+    let key = options.key.clone().or_else(|| before?.key.clone());
+    let tag_prefix = options.tag_prefix.clone().or_else(|| before?.tag_prefix.clone());
+
+    let release = match &spec.reference {
+        Some(tag) => client.release(host, path, Some(tag))?,
+        None => client.latest(host, path, tag_prefix.as_deref())?,
+    };
+    let candidate = Candidate::new(host, release, Checker::new(client, &spec.origin));
+    let tag = candidate.release.tag_name.as_str();
+    let label = format!("{spec} {tag}");
+    candidate.report.print(&label);
+
+    let is_new_key = key.as_ref() != before.and_then(|r| r.key.as_ref());
+    let is_new_prefix = tag_prefix.as_ref() != before.and_then(|r| r.tag_prefix.as_ref());
+    let asset = options.asset.as_deref().map(|a| match &options.asset_version {
+        Some(version) => follow_version(a, version, tag),
+        None => a.to_string(),
+    });
     let request = Request {
         origin: &spec.origin,
         pinned: spec.reference.is_some(),
-        asset: options.asset.clone(),
+        asset,
+        tag_prefix,
+        key,
         bin: &options.bin,
         runtime: &options.runtime,
         force: options.force,
     };
-    let is_installed = |r: &Receipt| matches!(r.source, Source::Release { .. }) && r.version == tag;
-    if options.asset.is_none() && keep_installed(&request, store, supplier, is_installed)? {
+    // What a project calls its latest release can be older than what is there, such as a pre-release.
+    let is_right = |installed: &str| {
+        if spec.reference.is_some() || is_new_prefix { installed == tag } else { !is_update(installed, tag) }
+    };
+    let is_installed = |r: &Receipt| matches!(r.source, Source::Release { .. }) && is_right(&r.version);
+    if options.asset.is_none() && !is_new_key && keep_installed(&request, store, supplier, is_installed)? {
         return Ok(());
     }
-    ask::about_installing(&report, tag, options.allow_vulnerable)?;
-    deploy_release(&request, host, &release, store, client, supplier)
+    if let Some(days) = candidate.days_to_wait(policy).filter(|_| spec.reference.is_none()) {
+        let days = vulns::count(days as usize, "more day", "more days");
+        bail!("{tag} is too new, wait {days}; to install it now, use --min-age 0, or add @tag for an older one");
+    }
+    let allow = policy.allow_vulnerable;
+    ask::about_installing(&candidate.report, tag, allow)?;
+    let approve = |report: &Report| {
+        report.print(&label);
+        if report.not_in(&[&candidate.report]).is_empty() {
+            return Ok(());
+        }
+        ask::about_installing(report, tag, allow)
+    };
+    deploy_release(&request, &candidate, None, context, &approve).map(drop)
 }
 
-fn install_source(
-    spec: &Spec,
-    options: &InstallOptions,
-    choices: &Choices,
-    store: &Store,
-    supplier: &Supplier,
-    builder: &mut Builder,
-) -> Result<()> {
-    if options.asset.is_some() {
-        bail!("--asset is for releases, but this gets built from source");
+fn install_source(spec: &Spec, options: &InstallOptions, context: &Context, builder: &mut Builder) -> Result<()> {
+    let &Context { store, supplier, policy, .. } = context;
+    let choices = &options.choices;
+    if options.asset.is_some() || options.tag_prefix.is_some() || options.key.is_some() {
+        bail!("--asset, --key and --tags are for releases, but this gets built from source");
     }
     if let Some(dir) = spec.origin.local_path() {
         if !dir.exists() {
@@ -145,6 +238,8 @@ fn install_source(
         origin: &spec.origin,
         pinned,
         asset: None,
+        tag_prefix: None,
+        key: None,
         bin: &options.bin,
         runtime: &options.runtime,
         force: options.force,
@@ -158,7 +253,7 @@ fn install_source(
         return Ok(());
     }
     // Ask before running any of the project's code.
-    let allow = options.allow_vulnerable;
+    let allow = policy.allow_vulnerable;
     ask::about_installing(&job.report, &version, allow)?;
     let target = Target {
         reference: spec.reference.clone(),
@@ -256,20 +351,33 @@ struct Request<'a> {
     origin: &'a Origin,
     pinned: bool,
     asset: Option<String>,
+    tag_prefix: Option<String>,
+    key: Option<String>,
     bin: &'a [String],
     runtime: &'a [String],
     force: bool,
 }
 
-/// Downloads, verifies, unpacks and links a release.
+/// A verified download.
+struct Fetched {
+    dir: TempDir,
+    asset: String,
+    sha256: String,
+}
+
+/// Downloads, verifies, unpacks and links a release. Returns what is known about it.
+///
+/// If the programs turn out to say what they were built from, `approve` gets to see the complete
+/// report, and can still prevent the installation.
 fn deploy_release(
     request: &Request,
-    site: Host,
-    release: &Release,
-    store: &Store,
-    client: &Client,
-    supplier: &Supplier,
-) -> Result<()> {
+    candidate: &Candidate,
+    mut fetched: Option<Fetched>,
+    context: &Context,
+    approve: &dyn Fn(&Report) -> Result<()>,
+) -> Result<Report> {
+    let &Context { store, client, supplier, .. } = context;
+    let Candidate { host: site, release, checker, report } = candidate;
     let name = request.origin;
     if let Some(dependent) = store.dependents(name)?.first() {
         bail!("{} was built with it and needs it from source; use --build", dependent.origin);
@@ -279,10 +387,16 @@ fn deploy_release(
     let candidates = asset::select(release, name.name(), request.asset.as_deref(), &host)?;
     let mut obstacles = String::new();
     for (i, asset) in candidates.iter().enumerate() {
-        println!("{name} {}: downloading {}", release.tag_name, asset.name);
-        let staging = store.staging()?;
-        let download = staging.path().join("download");
-        let sha256 = fetch(site, asset, release, client, &download)?;
+        let Fetched { dir, sha256, .. } = match fetched.take().filter(|f| f.asset == asset.name) {
+            Some(fetched) => fetched,
+            None => {
+                println!("{name} {}: downloading {}", release.tag_name, asset.name);
+                let dir = store.staging()?;
+                let sha256 = fetch(*site, asset, release, client, request.key.as_deref(), dir.path())?;
+                Fetched { dir, asset: asset.name.clone(), sha256 }
+            }
+        };
+        let download = dir.path().join(DOWNLOAD);
 
         let unpacked = store.staging()?;
         let files = unpacked.path();
@@ -291,10 +405,8 @@ fn deploy_release(
             extract::find_binaries(files, name.name(), request.bin, &host).with_context(|| asset.name.clone())?;
 
         // Releases are built on some other distribution, so see whether this one will do.
-        let mut problems = Vec::new();
-        for binary in &binaries {
-            problems.extend(elf::obstacle(&files.join(&binary.path))?);
-        }
+        let loader = Loader::new();
+        let problems: Vec<_> = binaries.iter().filter_map(|b| loader.obstacle(&files.join(&b.path))).collect();
         if let Some(problem) = problems.first()
             && problems.len() == binaries.len()
         {
@@ -307,6 +419,13 @@ fn deploy_release(
             eprintln!("warning: {} will not run here: {problem}", asset.name);
         }
 
+        let dependencies = embedded::dependencies(files, &binaries, client.is_public(*site)).known;
+        let mut report = report.clone();
+        if !dependencies.is_empty() {
+            report = checker.with_dependencies(report, &dependencies);
+            approve(&report)?;
+        }
+
         let build = store.new_build_id(name, &release.tag_name);
         let prefix = store.files_dir(name, &build);
         let place = desktop::Place { prefix: &prefix, bin_dir: &store.bin_dir, binaries: &binaries };
@@ -317,6 +436,8 @@ fn deploy_release(
             pinned: request.pinned,
             automatic: false,
             asset_filter: request.asset.clone(),
+            tag_prefix: request.tag_prefix.clone(),
+            key: request.key.clone(),
             bin_filter: request.bin.to_vec(),
             source: Source::Release { asset: asset.name.clone(), url: asset.browser_download_url.clone(), sha256 },
             build,
@@ -331,17 +452,34 @@ fn deploy_release(
         store.commit(&receipt, request.force)?;
         store.note_distro_use(name)?;
         announce(&receipt, previous.as_ref(), store);
-        return Ok(());
+        // It may have been built from source before.
+        remove_unneeded(store, previous.iter().flat_map(|p| &p.uses).map(|u| &u.origin))?;
+        return Ok(report);
     }
     bail!("no build in {} runs on this system (use --asset to install one regardless):{obstacles}", release.tag_name);
 }
 
-/// Downloads an asset, verifies it and returns its SHA-256.
-fn fetch(host: Host, asset: &Asset, release: &Release, client: &Client, dest: &Path) -> Result<String> {
-    let sha256 = client.download(host, asset, dest)?;
-    match client.published_sha256(host, release, asset)? {
-        Some(expected) => forge::verify(asset, &expected, &sha256)?,
+const DOWNLOAD: &str = "download";
+
+/// Downloads an asset into a directory, verifies it and returns its SHA-256.
+fn fetch(
+    host: Host,
+    asset: &Asset,
+    release: &Release,
+    client: &Client,
+    key: Option<&str>,
+    dir: &Path,
+) -> Result<String> {
+    let file = dir.join(DOWNLOAD);
+    let sha256 = client.download(host, asset, &file)?;
+    match client.published_checksum(host, release, asset)? {
+        Some(expected) => forge::verify(asset, &expected, &sha256, &file)?,
+        // A signature says more than a checksum could.
+        None if key.is_some() => {}
         None => eprintln!("warning: the release has no checksum for {}; cannot verify it", asset.name),
+    }
+    if let Some(key) = key {
+        client.check_signature(host, release, asset, key, &file)?;
     }
     Ok(sha256)
 }
@@ -356,9 +494,10 @@ impl Receipt {
         }
     }
 
-    fn revision(&self) -> Revision<'_> {
+    /// `embedded` is what the programs say about their dependencies.
+    pub fn revision<'r>(&'r self, embedded: &'r [Dependency]) -> Revision<'r> {
         match &self.source {
-            Source::Release { .. } => Revision::Release { tag: &self.version },
+            Source::Release { .. } => Revision::Release { tag: &self.version, dependencies: embedded },
             Source::Build { commit, tag, dependencies, .. } => {
                 Revision::Commit { commit, tag: tag.as_deref(), dependencies }
             }
@@ -366,47 +505,94 @@ impl Receipt {
     }
 }
 
-/// What checking an installed package brought up.
-struct Findings {
-    /// About the installed version.
-    current: Report,
-    latest: Latest,
-}
-
-enum Latest {
-    /// There is nothing newer.
-    Installed,
-    /// A newer release, and what is known about it.
-    Release { host: Host, release: Release, report: Report },
+/// What there is that is newer than an installed package.
+pub enum Newer {
+    Nothing,
+    Release {
+        host: Host,
+        release: Release,
+    },
     /// The branch has moved. The rest is only known after fetching it.
     Commit,
 }
 
-fn examine(receipt: &Receipt, client: &Client) -> Result<Findings> {
-    let checker = Checker::new(client, &receipt.origin);
-    let current = checker.check(receipt.revision());
-    let latest = match (&receipt.source, &receipt.origin) {
+pub fn find_newer(receipt: &Receipt, client: &Client) -> Result<Newer> {
+    match (&receipt.source, &receipt.origin) {
         (Source::Release { .. }, Origin::Forge { host, path }) => {
-            let release = match client.release(*host, path, None) {
-                Ok(release) if is_update(&receipt.version, &release.tag_name) => release,
-                Ok(_) => return Ok(Findings { current, latest: Latest::Installed }),
+            let prefix = receipt.tag_prefix.as_deref();
+            if prefix.is_none()
+                && let Some(latest) = client.latest_tag(*host, path)
+                && !is_update(&receipt.version, &latest)
+            {
+                return Ok(Newer::Nothing);
+            }
+            match client.latest(*host, path, prefix) {
+                Ok(release) if is_update(&receipt.version, &release.tag_name) => {
+                    Ok(Newer::Release { host: *host, release })
+                }
+                Ok(_) => Ok(Newer::Nothing),
                 // Pinned versions are often pre-releases of projects without any stable release.
-                Err(_) if receipt.pinned => return Ok(Findings { current, latest: Latest::Installed }),
-                Err(error) => return Err(error),
-            };
-            let report = checker.check(Revision::Release { tag: &release.tag_name });
-            Latest::Release { host: *host, release, report }
-        }
-        (Source::Build { url, commit, .. }, _) if !receipt.pinned => {
-            if git::latest_commit(&Invoker::detect()?, url, receipt.follows())? == *commit {
-                Latest::Installed
-            } else {
-                Latest::Commit
+                Err(_) if receipt.pinned => Ok(Newer::Nothing),
+                Err(error) => Err(error),
             }
         }
-        _ => Latest::Installed,
+        (Source::Build { url, commit, .. }, _) if !receipt.pinned => {
+            let latest = git::latest_commit(&Invoker::detect()?, url, receipt.follows())?;
+            Ok(if latest == *commit { Newer::Nothing } else { Newer::Commit })
+        }
+        _ => Ok(Newer::Nothing),
+    }
+}
+
+/// What checking an installed package brought up.
+struct Findings<'a> {
+    /// About the installed version.
+    current: Report,
+    latest: Latest<'a>,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum Latest<'a> {
+    Installed,
+    Release(Candidate<'a>),
+    Commit,
+}
+
+/// Checks a package whose files are in a directory.
+fn examine<'a>(receipt: &Receipt, files: &Path, client: &'a Client) -> Result<Findings<'a>> {
+    let checker = Checker::new(client, &receipt.origin);
+    let embedded = match (&receipt.source, &receipt.origin) {
+        (Source::Release { .. }, Origin::Forge { host, .. }) => {
+            embedded::dependencies(files, &receipt.binaries, client.is_public(*host)).known
+        }
+        _ => Vec::new(),
+    };
+    let current = checker.check(receipt.revision(&embedded));
+    let latest = match find_newer(receipt, client)? {
+        Newer::Nothing => Latest::Installed,
+        Newer::Release { host, release } => Latest::Release(Candidate::new(host, release, checker)),
+        Newer::Commit => Latest::Commit,
     };
     Ok(Findings { current, latest })
+}
+
+/// Does something for each item, several at once. Returns the results in order.
+pub fn in_parallel<T: Sync, R: Send>(items: &[T], workers: usize, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    thread::scope(|scope| {
+        for _ in 0..workers.min(items.len()) {
+            scope.spawn(|| {
+                while let Some((item, result)) = {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    items.get(i).zip(results.get(i))
+                } {
+                    *result.lock().expect("nobody else uses it") = Some(work(item));
+                }
+            });
+        }
+    });
+    results.into_iter().map(|r| r.into_inner().expect("no worker panicked").expect("all items had a turn")).collect()
 }
 
 /// Projects may mark a maintenance release of an old series as the latest, so compare versions
@@ -418,9 +604,12 @@ fn is_update(installed: &str, latest: &str) -> bool {
     }
 }
 
-pub fn update(packages: &[String], scope: Scope, allow_vulnerable: bool, auto: bool) -> Result<()> {
+/// How many requests for information to make at once.
+pub const CHECKS: usize = 8;
+
+pub fn update(packages: &[String], scope: Scope, policy: Policy, dry_run: bool) -> Result<()> {
     let store = Store::open(scope)?;
-    let _lock = store.lock()?;
+    let _lock = if dry_run { None } else { Some(store.lock()?) };
     let receipts = if packages.is_empty() {
         store.list()?
     } else {
@@ -434,7 +623,8 @@ pub fn update(packages: &[String], scope: Scope, allow_vulnerable: bool, auto: b
         store.list()?.into_iter().filter(is_part).collect()
     };
     let client = Client::from_env();
-    let supplier = Supplier::new(&store, auto);
+    let supplier = Supplier::new(&store, policy.auto);
+    let context = Context { store: &store, client: &client, supplier: &supplier, policy };
 
     let mut failed = HashSet::new();
     let mut vulnerable = 0;
@@ -445,31 +635,41 @@ pub fn update(packages: &[String], scope: Scope, allow_vulnerable: bool, auto: b
             vulnerable += usize::from(outcome.vulnerable);
         }
         Err(error) => {
-            eprintln!("error: cannot update {}: {error:#}", receipt.origin);
+            eprintln!("error: cannot update {}: {}", receipt.origin, describe(&error));
             failed.insert(receipt.origin.clone());
         }
     };
 
     // Checking releases takes many small requests, so do that in parallel. Not so for git, as
     // ssh may have to ask for a passphrase.
-    const WORKERS: usize = 8;
     let (releases, mut builds): (Vec<_>, Vec<_>) =
         receipts.iter().partition(|r| matches!(r.source, Source::Release { .. }));
-    for batch in releases.chunks(WORKERS) {
-        let findings: Vec<Result<Findings>> = thread::scope(|scope| {
-            let threads: Vec<_> = batch.iter().map(|r| scope.spawn(|| examine(r, &client))).collect();
-            threads.into_iter().map(|t| t.join().expect("check panicked")).collect()
-        });
-        for (receipt, findings) in batch.iter().zip(findings) {
-            let outcome =
-                findings.and_then(|f| update_release(receipt, f, allow_vulnerable, &store, &client, &supplier));
-            finish(receipt, outcome);
+    let files = |r: &Receipt| store.files_dir(&r.origin, &r.build);
+    let releases: Vec<_> = releases.into_iter().map(|r| (r, files(r))).collect();
+    let findings = in_parallel(&releases, CHECKS, |(receipt, files)| examine(receipt, files, &client));
+    let releases = releases.iter().map(|(r, _)| *r).zip(findings);
+    if dry_run {
+        let builds = builds.into_iter().map(|r| (r, examine(r, &files(r), &client)));
+        return preview(releases.chain(builds), &context);
+    }
+
+    // First all questions, then all downloads, and then nothing else can hold up the rest.
+    let mut upgrades = Vec::new();
+    for (receipt, findings) in releases {
+        match findings.and_then(|f| plan_release(receipt, f, &context)) {
+            Ok(Step::Upgrade(upgrade)) => upgrades.push(*upgrade),
+            Ok(Step::Stay(outcome)) => finish(receipt, Ok(outcome)),
+            Err(error) => finish(receipt, Err(error)),
         }
+    }
+    let fetched = fetch_all(&upgrades, &context);
+    for (upgrade, fetched) in upgrades.iter().zip(fetched) {
+        finish(upgrade.receipt, fetched.and_then(|f| upgrade.perform(f, &context)));
     }
 
     let mut not_rebuilt = 0;
     if !builds.is_empty() {
-        let mut builder = Builder::new(&store, &client, &supplier, allow_vulnerable)?;
+        let mut builder = Builder::new(&store, &client, &supplier, policy)?;
         // What a package uses comes before it, as that uses less.
         builds.sort_by_key(|r| r.uses.len());
         for receipt in builds {
@@ -478,8 +678,8 @@ pub fn update(packages: &[String], scope: Scope, allow_vulnerable: bool, auto: b
             let outcome = if builder.has_built(&receipt.origin) {
                 Ok(Outcome { updated: true, vulnerable: false })
             } else {
-                examine(&receipt, &client)
-                    .and_then(|f| update_build(&receipt, f, allow_vulnerable, &mut builder, &client, &supplier))
+                examine(&receipt, &files(&receipt), &client)
+                    .and_then(|f| update_build(&receipt, f, policy.allow_vulnerable, &mut builder, &supplier))
             };
             finish(&receipt, outcome);
         }
@@ -509,41 +709,91 @@ struct Outcome {
     vulnerable: bool,
 }
 
-fn update_release(
-    receipt: &Receipt,
-    Findings { current, latest }: Findings,
-    allow_vulnerable: bool,
-    store: &Store,
-    client: &Client,
-    supplier: &Supplier,
-) -> Result<Outcome> {
+/// Says what an update would do.
+fn preview<'r>(findings: impl Iterator<Item = (&'r Receipt, Result<Findings<'r>>)>, context: &Context) -> Result<()> {
+    let (mut updates, mut failed) = (0, 0);
+    for (receipt, findings) in findings {
+        let name = &receipt.origin;
+        match findings {
+            Err(error) => {
+                eprintln!("error: cannot check {name}: {}", describe(&error));
+                failed += 1;
+            }
+            Ok(Findings { current, latest }) => {
+                current.print(&format!("{name} {}", receipt.version));
+                match latest {
+                    Latest::Release(candidate) if !receipt.pinned => {
+                        let tag = &candidate.release.tag_name;
+                        if candidate.days_to_wait(context.policy).is_none() {
+                            updates += 1;
+                            println!("{name}: {} -> {tag}", receipt.version);
+                        } else {
+                            println!("{name}: {tag} is out, but too new");
+                        }
+                        candidate.report.print(&format!("{name} {tag}"));
+                    }
+                    Latest::Commit => {
+                        updates += 1;
+                        println!("{name}: {} -> newer commits", receipt.version);
+                    }
+                    _ => {
+                        if let Some(outdated) = context.store.outdated_use(receipt)? {
+                            updates += 1;
+                            println!("{name}: to be rebuilt, because it uses an older {outdated}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{} to update; nothing has been changed", vulns::count(updates, "package", "packages"));
+    if failed > 0 {
+        bail!("{} could not be checked", vulns::count(failed, "package", "packages"));
+    }
+    Ok(())
+}
+
+enum Step<'a> {
+    Stay(Outcome),
+    Upgrade(Box<Upgrade<'a>>),
+}
+
+/// A release that will replace the installed one.
+struct Upgrade<'a> {
+    receipt: &'a Receipt,
+    current: Report,
+    candidate: Candidate<'a>,
+    asset: Option<String>,
+}
+
+fn plan_release<'a>(
+    receipt: &'a Receipt,
+    Findings { current, latest }: Findings<'a>,
+    context: &Context,
+) -> Result<Step<'a>> {
+    let &Context { store, supplier, policy, .. } = context;
     let name = &receipt.origin;
     let installed = format!("{name} {}", receipt.version);
-    let stay = || Outcome { updated: false, vulnerable: !current.found.is_empty() };
     match latest {
-        Latest::Release { host, release, report } if !receipt.pinned => {
-            let tag = &release.tag_name;
+        Latest::Release(candidate) if !receipt.pinned => {
+            let tag = &candidate.release.tag_name;
+            let is_fix = !current.not_in(&[&candidate.report]).is_empty();
+            if let Some(days) = candidate.days_to_wait(policy).filter(|_| !is_fix) {
+                current.print(&installed);
+                let days = vulns::count(days as usize, "more day", "more days");
+                println!("{installed} stays for {days}, because {tag} is too new");
+                return Ok(Step::Stay(Outcome { updated: false, vulnerable: !current.found.is_empty() }));
+            }
             println!("{name}: {} -> {tag}", receipt.version);
-            announce_fixes(name, &current, &report);
-            report.print(&format!("{name} {tag}"));
-            ask::about_updating(receipt, tag, &report, &[&current], allow_vulnerable)?;
+            announce_fixes(name, &current, &candidate.report);
+            candidate.report.print(&format!("{name} {tag}"));
+            ask::about_updating(receipt, tag, &candidate.report, &[&current], policy.allow_vulnerable)?;
             let asset = receipt.asset_filter.as_deref().map(|f| follow_version(f, &receipt.version, tag));
-            let request = Request {
-                origin: name,
-                pinned: false,
-                asset,
-                bin: &receipt.bin_filter,
-                runtime: &receipt.extra_runtime,
-                force: false,
-            };
-            deploy_release(&request, host, &release, store, client, supplier)?;
-            Ok(Outcome { updated: true, vulnerable: !report.found.is_empty() })
+            return Ok(Step::Upgrade(Box::new(Upgrade { receipt, current, candidate, asset })));
         }
-        Latest::Release { release, .. } => {
+        Latest::Release(candidate) => {
             current.print(&installed);
-            println!("{installed} is pinned; run `pkg install {name}` to switch to {}", release.tag_name);
-            supplier.provide_programs(receipt.programs(), name)?;
-            Ok(stay())
+            println!("{installed} is pinned; run `pkg install {name}` to switch to {}", candidate.release.tag_name);
         }
         _ => {
             current.print(&installed);
@@ -551,9 +801,55 @@ fn update_release(
             if let Some(problem) = library_problem(receipt, store)? {
                 eprintln!("warning: {installed} no longer works: {problem}");
             }
-            supplier.provide_programs(receipt.programs(), name)?;
-            Ok(stay())
         }
+    }
+    supplier.provide_programs(receipt.programs(), name)?;
+    Ok(Step::Stay(Outcome { updated: false, vulnerable: !current.found.is_empty() }))
+}
+
+/// Downloads what most likely gets installed, several files at once.
+fn fetch_all(upgrades: &[Upgrade], context: &Context) -> Vec<Result<Fetched>> {
+    const DOWNLOADS: usize = 4;
+    let host = Platform::host();
+    let start = |upgrade: &Upgrade| -> Result<Fetched> {
+        let (name, release) = (&upgrade.receipt.origin, &upgrade.candidate.release);
+        let asset = asset::select(release, name.name(), upgrade.asset.as_deref(), &host)?[0].name.clone();
+        println!("{name} {}: downloading {asset}", release.tag_name);
+        Ok(Fetched { dir: context.store.staging()?, asset, sha256: String::new() })
+    };
+    let started: Vec<_> = upgrades.iter().map(|u| (u, start(u))).collect();
+    let client = context.client;
+    let sums = in_parallel(&started, DOWNLOADS, |(upgrade, fetched)| {
+        let Candidate { host, release, .. } = &upgrade.candidate;
+        let Ok(Fetched { dir, asset, .. }) = fetched else { return Ok(String::new()) };
+        let asset = release.assets.iter().find(|a| a.name == *asset).context("it has disappeared")?;
+        fetch(*host, asset, release, client, upgrade.receipt.key.as_deref(), dir.path())
+    });
+    started.into_iter().zip(sums).map(|((_, fetched), sum)| Ok(Fetched { sha256: sum?, ..fetched? })).collect()
+}
+
+impl Upgrade<'_> {
+    fn perform(&self, fetched: Fetched, context: &Context) -> Result<Outcome> {
+        let Upgrade { receipt, current, candidate, asset } = self;
+        let (name, tag) = (&receipt.origin, &candidate.release.tag_name);
+        let request = Request {
+            origin: name,
+            pinned: false,
+            asset: asset.clone(),
+            tag_prefix: receipt.tag_prefix.clone(),
+            key: receipt.key.clone(),
+            bin: &receipt.bin_filter,
+            runtime: &receipt.extra_runtime,
+            force: false,
+        };
+        let approve = |report: &Report| {
+            announce_fixes(name, current, report);
+            report.print(&format!("{name} {tag}"));
+            let allow = context.policy.allow_vulnerable;
+            ask::about_updating(receipt, tag, report, &[current, &candidate.report], allow)
+        };
+        let report = deploy_release(&request, candidate, Some(fetched), context, &approve)?;
+        Ok(Outcome { updated: true, vulnerable: !report.found.is_empty() })
     }
 }
 
@@ -562,7 +858,6 @@ fn update_build(
     Findings { current, latest }: Findings,
     allow_vulnerable: bool,
     builder: &mut Builder,
-    client: &Client,
     supplier: &Supplier,
 ) -> Result<Outcome> {
     let name = &receipt.origin;
@@ -571,8 +866,8 @@ fn update_build(
     };
     if !matches!(latest, Latest::Commit) {
         let installed = format!("{name} {}", receipt.version);
+        current.print(&installed);
         // Something it uses may have been updated just now.
-        Checker::new(client, name).check(receipt.revision()).print(&installed);
         let reason = builder.reason_to_rebuild(receipt)?;
         match &reason {
             Some(reason) => {
@@ -622,8 +917,8 @@ fn library_problem(receipt: &Receipt, store: &Store) -> Result<Option<String>> {
         return Ok(links::inspect(&files, store.root())?.problem());
     }
     // Releases may come with extras that have never worked here, so only the commands count.
-    let problems = receipt.binaries.iter().map(|b| elf::obstacle(&files.join(&b.path)));
-    Ok(problems.collect::<Result<Vec<_>>>()?.into_iter().flatten().next())
+    let loader = Loader::new();
+    Ok(receipt.binaries.iter().find_map(|b| loader.obstacle(&files.join(&b.path))))
 }
 
 fn announce_fixes(name: &Origin, current: &Report, report: &Report) {
@@ -634,7 +929,7 @@ fn announce_fixes(name: &Origin, current: &Report, report: &Report) {
 }
 
 /// Adapts an `--asset` that contains the version, like `fd-v10.2.0-x86_64-unknown-linux-musl`.
-fn follow_version(filter: &str, old_tag: &str, new_tag: &str) -> String {
+pub fn follow_version(filter: &str, old_tag: &str, new_tag: &str) -> String {
     match (version::number(old_tag), version::number(new_tag)) {
         (Some(old), Some(new)) => filter.replace(old, new),
         _ => filter.to_string(),
@@ -642,7 +937,7 @@ fn follow_version(filter: &str, old_tag: &str, new_tag: &str) -> String {
 }
 
 /// Finds an installed package by its name, or by what was given to install it.
-fn find_installed(store: &Store, package: &str) -> Result<Receipt> {
+pub fn find_installed(store: &Store, package: &str) -> Result<Receipt> {
     let mut matches = store.list()?;
     if package.contains(['/', ':']) || matches!(package, "." | "..") {
         let origin = Spec::parse(package)?.origin;
@@ -682,8 +977,11 @@ pub fn remove(packages: &[String], scope: Scope) -> Result<()> {
         }
     }
     receipts.sort_by_key(|r| Reverse(r.uses.len()));
-    receipts.dedup_by(|a, b| a.origin.is_same(&b.origin));
     for receipt in &receipts {
+        // It may be named twice, or be gone along with the only one that needed it.
+        if store.receipt(&receipt.origin)?.is_none() {
+            continue;
+        }
         store.remove(receipt)?;
         println!("{} {}: removed{}", receipt.origin, receipt.version, prefixed(" ", &commands(receipt)));
         remove_unneeded(&store, receipt.uses.iter().map(|u| &u.origin))?;
@@ -725,6 +1023,17 @@ pub fn check(scopes: &[Scope]) -> Result<()> {
         for receipt in store.list()? {
             let mut problems = store.link_problems(&receipt);
             problems.extend(library_problem(&receipt, &store)?);
+            for file in store.changed_files(&receipt)?.iter().take(5) {
+                let path = store.files_dir(&receipt.origin, &receipt.build).join(file);
+                // It is enough to hear once that something is missing.
+                if path.symlink_metadata().is_ok() {
+                    problems.push(format!("{file} has been changed since it was installed"));
+                } else if !problems.iter().any(|p| p.contains(file.as_str()))
+                    && !problems.iter().any(|p| p.ends_with("is missing"))
+                {
+                    problems.push(format!("{file} is missing"));
+                }
+            }
             let missing = supply::missing_programs(&store, receipt.programs());
             problems.extend(missing.iter().map(|p| format!("it needs the program {p} to run, which is not installed")));
             for item in &receipt.uses {
@@ -749,32 +1058,19 @@ pub fn check(scopes: &[Scope]) -> Result<()> {
     println!("{} checked", vulns::count(checked, "package", "packages"));
     if broken > 0 {
         bail!(
-            "{} with problems; `pkg update` rebuilds what was built from source and gets missing programs, and \
-             `pkg install --force` reinstalls anything else",
+            "{} with problems; `pkg update` rebuilds what was built from source and lacks something, and gets missing \
+             programs; `pkg install --force` reinstalls anything else",
             vulns::count(broken, "package", "packages")
         );
     }
     Ok(())
 }
 
-pub fn list(scopes: &[Scope]) -> Result<()> {
-    for &scope in scopes {
-        let place = if scope == Scope::System { "system" } else { "user" };
-        for receipt in Store::open(scope)?.list()? {
-            let pinned = if receipt.pinned { ", pinned" } else { "" };
-            let automatic = if receipt.automatic { ", automatic" } else { "" };
-            let commands = prefixed(" ", &commands(&receipt));
-            println!("{} {} [{place}{pinned}{automatic}]{commands}", receipt.origin, receipt.version);
-        }
-    }
-    Ok(())
-}
-
-fn prefixed(prefix: &str, text: &str) -> String {
+pub fn prefixed(prefix: &str, text: &str) -> String {
     if text.is_empty() { String::new() } else { format!("{prefix}{text}") }
 }
 
-fn commands(receipt: &Receipt) -> String {
+pub fn commands(receipt: &Receipt) -> String {
     receipt.commands().iter().map(|b| b.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 

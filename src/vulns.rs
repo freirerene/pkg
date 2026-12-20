@@ -156,7 +156,7 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
 }
 
 /// Makes text from the internet safe and short enough to print on one line.
-fn clean(text: &str) -> String {
+pub fn clean(text: &str) -> String {
     const MAX: usize = 100;
     let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -171,6 +171,8 @@ fn clean(text: &str) -> String {
 pub enum Revision<'a> {
     Release {
         tag: &'a str,
+        /// What the programs say that they were built from.
+        dependencies: &'a [Dependency],
     },
     Commit {
         commit: &'a str,
@@ -205,7 +207,7 @@ impl<'a> Checker<'a> {
             report.advisories_url = format!("{url}/security/advisories");
         }
         let tag = match revision {
-            Revision::Release { tag } => Some(tag),
+            Revision::Release { tag, .. } => Some(tag),
             Revision::Commit { tag, .. } => tag,
         };
         let version = tag.and_then(Version::from_tag);
@@ -225,7 +227,13 @@ impl<'a> Checker<'a> {
             Ok(found) => found.into_iter().for_each(|v| report.add(v)),
             Err(error) => report.failures.push(format!("OSV: {error:#}")),
         }
-        if let Revision::Commit { dependencies, .. } = revision {
+        let (Revision::Release { dependencies, .. } | Revision::Commit { dependencies, .. }) = revision;
+        self.with_dependencies(report, dependencies)
+    }
+
+    /// Adds what is known about the dependencies to a report.
+    pub fn with_dependencies(&self, mut report: Report, dependencies: &[Dependency]) -> Report {
+        if !dependencies.is_empty() {
             match self.check_dependencies(dependencies, &mut report.failures) {
                 Ok(found) => {
                     found.into_iter().for_each(|v| report.add(v));
@@ -244,7 +252,7 @@ impl<'a> Checker<'a> {
     fn ask_osv(&self, revision: Revision, version: Option<&Version>) -> anyhow::Result<Vec<Vulnerability>> {
         let mut found = Vec::new();
         match (revision, &self.project_url) {
-            (Revision::Release { tag }, Some(url)) => {
+            (Revision::Release { tag, .. }, Some(url)) => {
                 for record in self.client.osv_by_tag(url, tag)?.iter().filter(|r| r.withdrawn.is_none()) {
                     if let Some(fixed_in) = record.affects(url, tag, version) {
                         found.push(record.to_vulnerability(fixed_in));
@@ -270,7 +278,7 @@ impl<'a> Checker<'a> {
     ) -> anyhow::Result<Vec<Vulnerability>> {
         let query = |d: &Dependency| match &d.commit {
             Some(commit) => json!({ "commit": commit }),
-            None => json!({ "package": { "ecosystem": CRATES_IO, "name": d.name }, "version": d.version }),
+            None => json!({ "package": { "ecosystem": d.ecosystem.name(), "name": d.name }, "version": d.version }),
         };
         let ids = self.client.osv_batch(&dependencies.iter().map(query).collect::<Vec<_>>())?;
 
@@ -298,20 +306,18 @@ impl<'a> Checker<'a> {
     }
 }
 
-const CRATES_IO: &str = "crates.io";
-
 /// Turns what OSV returned for a dependency into what matters on this machine.
 fn in_dependency(dependency: &Dependency, records: &[&OsvRecord]) -> Vec<Vulnerability> {
     let records: Vec<_> = records.iter().filter(|r| r.withdrawn.is_none()).collect();
     // Several databases have the same bug, but only RustSec says which systems it is about.
     let elsewhere: Vec<&str> =
-        records.iter().filter(|r| r.is_for_other_systems(&dependency.name)).flat_map(|r| r.names()).collect();
-    let relevant = records.iter().filter(|r| !r.is_informational(&dependency.name));
+        records.iter().filter(|r| r.is_for_other_systems(dependency)).flat_map(|r| r.names()).collect();
+    let relevant = records.iter().filter(|r| !r.is_informational(dependency));
     let relevant = relevant.filter(|r| !r.names().any(|n| elsewhere.contains(&n)));
     relevant
         .map(|record| Vulnerability {
             dependency: Some(clean(&format!("{} {}", dependency.name, dependency.version))),
-            ..record.to_vulnerability(record.crate_fix(dependency))
+            ..record.to_vulnerability(record.dependency_fix(dependency))
         })
         .collect()
 }
@@ -494,29 +500,28 @@ impl OsvRecord {
         std::iter::once(&self.id).chain(&self.aliases).map(String::as_str)
     }
 
-    fn about_crate(&self, name: &str) -> impl Iterator<Item = &OsvAffected> {
-        self.affected
-            .iter()
-            .filter(move |a| a.package.as_ref().is_some_and(|p| p.ecosystem == CRATES_IO && p.name == name))
+    fn about<'a>(&'a self, dependency: &'a Dependency) -> impl Iterator<Item = &'a OsvAffected> {
+        let is_it = |p: &OsvPackage| p.ecosystem == dependency.ecosystem.name() && p.name == dependency.name;
+        self.affected.iter().filter(move |a| a.package.as_ref().is_some_and(is_it))
     }
 
     /// RustSec also has notices, for example that a crate is no longer maintained.
-    fn is_informational(&self, name: &str) -> bool {
-        self.about_crate(name).any(|a| a.database_specific["informational"].is_string())
+    fn is_informational(&self, dependency: &Dependency) -> bool {
+        self.about(dependency).any(|a| a.database_specific["informational"].is_string())
     }
 
-    fn is_for_other_systems(&self, name: &str) -> bool {
+    fn is_for_other_systems(&self, dependency: &Dependency) -> bool {
         let excludes = |list: &Value, ours: &str| {
             list.as_array().is_some_and(|l| !l.is_empty() && !l.iter().any(|v| v.as_str() == Some(ours)))
         };
-        let mut about = self.about_crate(name).map(|a| &a.ecosystem_specific["affects"]).peekable();
+        let mut about = self.about(dependency).map(|a| &a.ecosystem_specific["affects"]).peekable();
         about.peek().is_some() && about.all(|a| excludes(&a["os"], consts::OS) || excludes(&a["arch"], consts::ARCH))
     }
 
-    /// The lowest version of a crate with the fix that is newer than the one in use.
-    fn crate_fix(&self, dependency: &Dependency) -> Option<String> {
+    /// The lowest version of a dependency with the fix that is newer than the one in use.
+    fn dependency_fix(&self, dependency: &Dependency) -> Option<String> {
         let current = Version::parse(&dependency.version)?;
-        let events = self.about_crate(&dependency.name).flat_map(|a| &a.ranges).flat_map(|r| &r.events);
+        let events = self.about(dependency).flat_map(|a| &a.ranges).flat_map(|r| &r.events);
         let fixes = events.filter_map(|e| e.fixed.as_deref()).filter_map(|f| Some((f, Version::parse(f)?)));
         fixes.filter(|(_, fix)| *fix > current).min_by(|a, b| a.1.cmp(&b.1)).map(|(text, _)| text.to_string())
     }
@@ -704,7 +709,8 @@ mod tests {
             }))
             .unwrap()
         };
-        let mio = Dependency { name: "mio".into(), version: "0.8.10".into(), commit: None };
+        let mio =
+            Dependency { name: "mio".into(), version: "0.8.10".into(), commit: None, ecosystem: Default::default() };
         let check = |records: &[&OsvRecord]| in_dependency(&mio, records);
         let github = record("GHSA-1", "CVE-1", json!([]), Value::Null);
 

@@ -20,16 +20,18 @@ use anyhow::{Context, Result, bail};
 use crate::{
     ask,
     build::{self, Build, Failure, Paths},
-    desktop, distro, extract,
+    desktop, distro, embedded, extract,
     forge::Client,
     git::{self, Checkout, Want},
-    install, links,
-    lockfile::{self, Dependency},
+    install::{self, Policy},
+    links,
+    lockfile::{self, Dependencies, Dependency},
     needs::{self, Kind, Need},
     platform::Platform,
     recipe::{Choices, Recipe},
+    sandbox::Sandbox,
     spec::{Origin, Spec},
-    store::{Receipt, Source, Store, Use},
+    store::{Receipt, Scope, Source, Store, Use},
     supply::Supplier,
     user::{Invoker, WorkDir},
     vulns::{self, Checker, Report, Revision},
@@ -39,8 +41,9 @@ pub struct Builder<'a> {
     pub user: Invoker,
     store: &'a Store,
     client: &'a Client,
-    allow_vulnerable: bool,
+    policy: Policy,
     supplier: &'a Supplier<'a>,
+    sandbox: Option<Sandbox>,
     work: WorkDir,
     jobs: usize,
     /// What is being built, each because the one before needs it.
@@ -98,23 +101,26 @@ enum Freshness {
 }
 
 impl<'a> Builder<'a> {
-    pub fn new(
-        store: &'a Store,
-        client: &'a Client,
-        supplier: &'a Supplier<'a>,
-        allow_vulnerable: bool,
-    ) -> Result<Self> {
+    pub fn new(store: &'a Store, client: &'a Client, supplier: &'a Supplier<'a>, policy: Policy) -> Result<Self> {
         // Those that we use ourselves.
         let missing = ["git", "tar"].into_iter().filter(|p| distro::find_program(p).is_none()).map(Need::program);
         supplier.install(&supplier.look_up(&missing.collect::<Vec<_>>())?, None)?;
         let user = Invoker::detect()?;
+        if user.is_root() {
+            eprintln!("warning: there is no other user to build as, so the project's code will run as root");
+        }
         let work = user.work_dir(store.scope)?;
+        let sandbox = if policy.sandbox { Sandbox::new(&user, store.root(), work.path()) } else { None };
+        if policy.sandbox && sandbox.is_none() {
+            eprintln!("warning: this kernel cannot keep builds away from your files");
+        }
         Ok(Builder {
             user,
             store,
             client,
-            allow_vulnerable,
+            policy,
             supplier,
+            sandbox,
             work,
             jobs: 0,
             stack: Vec::new(),
@@ -188,12 +194,13 @@ impl<'a> Builder<'a> {
             let uses = self.closure(&search.packages)?;
             // What has been compiled so far may be for another version of a library.
             if before.is_some_and(|b| b != uses) {
-                git::clean(&self.user, &source)?;
+                git::clean(&self.user, self.sandbox.as_ref(), &source)?;
             }
             before = Some(uses.clone());
             let prefixes = uses.iter().map(|u| self.store.files_dir(&u.origin, &u.build)).collect();
             let build = Build {
                 user: &self.user,
+                sandbox: self.sandbox.as_ref(),
                 source: &dir,
                 output: &output,
                 prefix: &prefix,
@@ -204,10 +211,20 @@ impl<'a> Builder<'a> {
                 paths: Paths { prefixes },
             };
             self.user.remove_dir(&output)?;
-            let built = match build.run() {
+            // Some makefiles install right away, and to where it will be in the end.
+            if self.store.scope == Scope::User {
+                self.store.reserve(&name, &build_id)?;
+            }
+            let built = build.run();
+            self.store.discard(&name, &build_id);
+            let built = match built {
                 Ok(built) => built,
                 Err(error) => {
-                    let needs = error.downcast_ref::<Failure>().map(|f| needs::parse(&f.log)).unwrap_or_default();
+                    let log = error.downcast_ref::<Failure>().map_or("", |f| &f.log);
+                    let needs = needs::parse(log);
+                    if self.sandbox.is_some() && log.contains("Permission denied") {
+                        eprintln!("note: builds cannot get at your files; if this one has to, use --no-sandbox");
+                    }
                     if !needs.is_empty() && self.satisfy(&needs, &name, &url, &mut search).context(error.to_string())? {
                         println!("{name} {version}: building again");
                         continue;
@@ -253,7 +270,10 @@ impl<'a> Builder<'a> {
         let dependencies = match dependencies {
             Some(dependencies) => dependencies,
             None => {
-                let dependencies = read_dependencies(&name, &source, &recipe)?.unwrap_or_default();
+                let mut dependencies = read_dependencies(&name, &source, &recipe)?.unwrap_or_default();
+                if dependencies.is_empty() {
+                    dependencies = known(&name, embedded::dependencies(&prefix, &binaries, false));
+                }
                 if !dependencies.is_empty() {
                     let complete = checker.check(checkout.revision(&dependencies));
                     if let Err(error) = approve(&report, &complete) {
@@ -273,6 +293,8 @@ impl<'a> Builder<'a> {
             pinned: target.pinned,
             automatic: target.automatic,
             asset_filter: None,
+            tag_prefix: None,
+            key: None,
             bin_filter: target.bin.to_vec(),
             source: Source::Build {
                 url,
@@ -548,7 +570,7 @@ impl<'a> Builder<'a> {
             let job = builder.prepare(origin, url, want, &choices)?;
             let label = format!("{origin} {}", job.checkout.version);
             job.report.print(&label);
-            let allow = builder.allow_vulnerable;
+            let allow = builder.policy.allow_vulnerable;
             ask::about_installing(&job.report, &job.checkout.version, allow)?;
             let target = Target {
                 reference: if let Want::Named(name) = want { Some(name.to_string()) } else { None },
@@ -612,12 +634,16 @@ fn parent(url: &str) -> &str {
 }
 
 fn read_dependencies(name: &Origin, source: &Path, recipe: &Recipe) -> Result<Option<Vec<Dependency>>> {
-    let Some(found) = lockfile::dependencies(source, &recipe.build_dir(source)?)? else { return Ok(None) };
+    Ok(lockfile::dependencies(source, &recipe.build_dir(source)?)?.map(|found| known(name, found)))
+}
+
+/// Leaves out the dependencies that nobody else should hear of.
+fn known(name: &Origin, found: Dependencies) -> Vec<Dependency> {
     if found.private > 0 {
         let private = vulns::count(found.private, "dependency", "dependencies");
-        eprintln!("warning: {name}: not checking {private} from private registries for vulnerabilities");
+        eprintln!("warning: {name}: not checking {private} from private places for vulnerabilities");
     }
-    Ok(Some(found.known))
+    found.known
 }
 
 impl Checkout {
@@ -630,8 +656,9 @@ impl Checkout {
 pub fn warn_about_shadows(store: &Store, commands: &[&str]) {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let mut seen = HashSet::new();
+    dirs.retain(|d| seen.insert(d.clone()));
     let Some(own) = dirs.iter().position(|d| *d == store.bin_dir) else { return };
-    dirs.dedup();
     for command in commands {
         // On some systems, several of these directories are the same.
         let is_other =

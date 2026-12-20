@@ -1,10 +1,13 @@
 //! Getting source code out of git repositories, local or remote.
 
-use std::{path::Path, process::Stdio};
+use std::{
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use anyhow::{Context, Result, bail};
 
-use crate::{user::Invoker, version::Version};
+use crate::{sandbox::Sandbox, user::Invoker, version::Version};
 
 /// What was checked out.
 #[derive(Debug)]
@@ -32,18 +35,31 @@ pub enum Want<'a> {
 struct Git<'a> {
     user: &'a Invoker,
     dir: &'a Path,
+    /// Whether code of the project has run there. Then the repository's own settings can be
+    /// anything, also to run something else.
+    is_used: bool,
+    sandbox: Option<&'a Sandbox>,
 }
 
 impl Git<'_> {
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = if self.is_used { self.user.build_command("git") } else { self.user.command("git") };
+        if let Some(sandbox) = self.sandbox {
+            sandbox.confine(&mut command, None);
+        }
+        command.arg("-C").arg(self.dir).args(args);
+        command
+    }
+
     /// Runs git and returns its output, or `None` if it fails.
     fn query(&self, args: &[&str]) -> Result<Option<String>> {
-        let output = self.user.command("git").arg("-C").arg(self.dir).args(args).output().context("cannot run git")?;
+        let output = self.command(args).output().context("cannot run git")?;
         Ok(output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string()))
     }
 
     /// Runs git with its messages visible to the user.
     fn run(&self, args: &[&str]) -> Result<()> {
-        let status = self.user.command("git").arg("-C").arg(self.dir).args(args).status().context("cannot run git")?;
+        let status = self.command(args).status().context("cannot run git")?;
         if !status.success() {
             bail!("git {} failed", args[0]);
         }
@@ -53,11 +69,18 @@ impl Git<'_> {
 
 /// Clones `url` into `dir` and checks out what is wanted.
 pub fn checkout(user: &Invoker, url: &str, want: Want, dir: &Path) -> Result<Checkout> {
-    let status = user.command("git").args(["clone", "--no-checkout", "--", url]).arg(dir).status();
+    let mut clone = user.command("git");
+    clone.args(["clone", "--no-checkout"]);
+    // Leaves out the content of old versions. Over SSH, fetching the rest later could mean asking
+    // for a passphrase again.
+    if url.starts_with("https://") {
+        clone.arg("--filter=blob:none");
+    }
+    let status = clone.args(["--", url]).arg(dir).status();
     if !status.context("cannot run git; is it installed?")?.success() {
         bail!("cannot clone {url}");
     }
-    let git = Git { user, dir };
+    let git = Git { user, dir, is_used: false, sandbox: None };
     let resolve = |name: &str| git.query(&["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]);
 
     let latest = match want {
@@ -96,8 +119,8 @@ pub fn checkout(user: &Invoker, url: &str, want: Want, dir: &Path) -> Result<Che
 }
 
 /// Deletes everything that building has left in a checkout.
-pub fn clean(user: &Invoker, dir: &Path) -> Result<()> {
-    let git = Git { user, dir };
+pub fn clean(user: &Invoker, sandbox: Option<&Sandbox>, dir: &Path) -> Result<()> {
+    let git = Git { user, dir, is_used: true, sandbox };
     git.run(&["checkout", "--quiet", "--force", "HEAD"])?;
     git.run(&["clean", "--quiet", "-ffdx"])?;
     if dir.join(".gitmodules").exists() {
@@ -147,8 +170,10 @@ fn list_remote(user: &Invoker, url: &str, reference: &str) -> Result<String> {
 
 /// Whether a local repository has changes that cloning it would miss.
 pub fn has_uncommitted_changes(user: &Invoker, dir: &Path) -> bool {
-    // Fails for bare repositories, which have no files to change.
-    let status = Git { user, dir }.query(&["status", "--porcelain"]);
+    // Fails for bare repositories, which have no files to change. The user has not agreed to run
+    // anything yet, and this is a setting with a program that git would run.
+    let git = Git { user, dir, is_used: true, sandbox: None };
+    let status = git.query(&["-c", "core.fsmonitor=false", "status", "--porcelain"]);
     status.is_ok_and(|s| s.is_some_and(|s| !s.is_empty()))
 }
 

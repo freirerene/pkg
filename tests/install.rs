@@ -13,7 +13,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use tempfile::TempDir;
 
 /// Responses by path. Questions to OSV go by "osv <repository url> <version>", "osv <commit>" or
@@ -93,9 +93,15 @@ impl World {
                     routes.get(&path).cloned()
                 };
                 drop(routes);
-                let status = if response.is_some() { "200 OK" } else { "404 Not Found" };
+                // Stands for the website, which has a redirect to the latest release.
+                let is_web = path.starts_with("/web/") && response.is_some();
+                let status = if is_web { "302 Found" } else { "200 OK" };
+                let status = if response.is_some() { status } else { "404 Not Found" };
                 let Response { body, next } = response.unwrap_or_default();
-                let link = next.map_or_else(String::new, |n| format!("Link: <{base}{n}>; rel=\"next\"\r\n"));
+                let link = next.map_or_else(String::new, |n| match is_web {
+                    true => format!("Location: {base}{n}\r\n"),
+                    false => format!("Link: <{base}{n}>; rel=\"next\"\r\n"),
+                });
                 let head =
                     format!("HTTP/1.1 {status}\r\n{link}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
@@ -174,6 +180,11 @@ impl World {
     }
 
     fn pkg(&self, args: &[&str]) -> (bool, String) {
+        self.pkg_with(args, &[])
+    }
+
+    /// Runs it with additional variables in the environment.
+    fn pkg_with(&self, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
         // Programs of the fake distribution come first.
         let tools = self.outside.path().join("bin");
         let has_distro = tools.join("dnf").exists();
@@ -202,6 +213,7 @@ impl World {
             .env_remove("GITHUB_TOKEN")
             .env_remove("GH_TOKEN")
             .env("NO_PROXY", "127.0.0.1")
+            .envs(env.iter().copied())
             .output()
             .unwrap();
         let text = [output.stdout, output.stderr].concat();
@@ -768,6 +780,25 @@ fn commits_are_checked_before_building() {
 }
 
 #[test]
+fn builds_get_no_more_rights_than_they_need() {
+    let w = World::new();
+    let repo = w.repo("tool");
+    repo.write(
+        "Makefile",
+        "install:\n\tmkdir -p $(PREFIX)/bin\n\tprintf '#!/bin/sh\\necho %s\\n' \\\n\
+         \t\t\"token=$$GITHUB_TOKEN$$GH_TOKEN$$GITLAB_TOKEN$$CODEBERG_TOKEN other=$$OTHER\" > $(PREFIX)/bin/tool\n\
+         \tgrep NoNewPrivs /proc/self/status | sed 's/^/echo /' >> $(PREFIX)/bin/tool\n\
+         \tchmod +x $(PREFIX)/bin/tool\n",
+    );
+    repo.commit();
+    let tokens = ["GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN", "CODEBERG_TOKEN"].map(|name| (name, "secret"));
+    let (success, text) = w.pkg_with(&["install", repo.path()], &[&tokens[..], &[("OTHER", "kept")]].concat());
+    assert!(success && !text.contains("secret"), "{text}");
+    // With the last one, programs such as sudo cannot give it any rights that it does not have.
+    assert_eq!(w.run("tool"), "token= other=kept\nNoNewPrivs: 1");
+}
+
+#[test]
 fn projects_without_a_build_system() {
     let w = World::new();
     let repo = w.repo("scripts");
@@ -828,7 +859,8 @@ fn gitlab_and_codeberg() {
     assert!(w.fails(&["install", "gitlab.com/g/none"]).contains("set GITLAB_TOKEN"));
 
     let url = format!("{}/file", w.url);
-    let asset = json!({ "name": "lab-linux.tar.gz", "size": 1, "browser_download_url": url });
+    let size = tarball(&["lab"], "x").len();
+    let asset = json!({ "name": "lab-linux.tar.gz", "size": size, "browser_download_url": url });
     add("/codeberg/repos/o/lab/releases/latest", json!({ "tag_name": "v3", "assets": [asset] }));
     let text = w.fails(&["install", "codeberg.org/o/lab"]);
     assert!(text.contains("already exists and belongs to gitlab.com/g/s/lab"), "{text}");
@@ -1001,9 +1033,8 @@ fn libraries(w: &World) -> [Repo; 3] {
 }
 
 fn builds(w: &World) -> usize {
-    let packages = fs::read_dir(w.store().join("packages/repos.git")).unwrap();
-    let builds = packages.flat_map(|p| fs::read_dir(p.unwrap().path()).unwrap());
-    builds.filter(|b| b.as_ref().unwrap().path().is_dir()).count()
+    let subdirs = |dir: PathBuf| fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir());
+    subdirs(w.store().join("packages")).flat_map(subdirs).flat_map(subdirs).count()
 }
 
 #[test]
@@ -1029,6 +1060,147 @@ fn libraries_are_built_first_and_removed_last() {
     let text = w.ok(&["remove", one.path()]);
     assert!(text.contains(two.path()) && text.contains("nothing needs it any more"), "{text}");
     assert!(is_empty(&w.store().join("packages")));
+}
+
+#[test]
+fn removing_several_packages() {
+    let w = World::new();
+    for name in ["a", "b", "c"] {
+        w.release(&format!("me/{name}"), "v1", &[(ASSET, tarball(&[name], name), None)]);
+        w.ok(&["install", &format!("me/{name}")]);
+    }
+    w.ok(&["remove", "a", "b", "me/A", "c"]);
+    assert!(w.ok(&["list"]).is_empty());
+
+    // Libraries that go away with the program, named along with it and before something else.
+    let [app, ..] = libraries(&w);
+    w.ok(&["install", app.path(), "--deps=auto"]);
+    w.ok(&["install", "me/c"]);
+    let text = w.ok(&["remove", "two", "app", "one", "c"]);
+    assert_eq!(text.matches(": removed").count(), 4, "{text}");
+    assert!(is_empty(&w.store().join("packages")));
+}
+
+#[test]
+fn one_failure_does_not_stop_the_rest() {
+    let w = World::new();
+    for name in ["a", "c"] {
+        w.release(&format!("me/{name}"), "v1", &[(ASSET, tarball(&[name], name), None)]);
+    }
+    let text = w.fails(&["install", "me/a", "me/none", "me/c"]);
+    assert!(text.contains("cannot install me/none") && text.contains("1 of 3 packages could not"), "{text}");
+    assert_eq!((w.run("a"), w.run("c")), ("a".into(), "c".into()));
+}
+
+#[test]
+fn installing_again_never_downgrades() {
+    let w = World::new();
+    w.release("me/tool", "v2.0-rc1", &[(ASSET, tarball(&["tool"], "two"), None)]);
+    w.ok(&["install", "me/tool@v2.0-rc1"]);
+    w.release("me/tool", "v1.9", &[(ASSET, tarball(&["tool"], "one"), None)]);
+    let text = w.ok(&["install", "me/tool"]);
+    assert!(text.contains("v2.0-rc1 is already installed") && text.contains("now be updated"), "{text}");
+    assert_eq!(w.run("tool"), "two");
+    // Unless asked to.
+    w.ok(&["install", "me/tool@v1.9"]);
+    assert_eq!(w.run("tool"), "one");
+}
+
+#[test]
+fn damaged_receipts_are_repaired() {
+    let w = World::new();
+    for name in ["a", "b"] {
+        w.release(&format!("me/{name}"), "v1", &[(ASSET, tarball(&[name], name), None)]);
+        w.ok(&["install", &format!("me/{name}")]);
+    }
+    fs::write(w.store().join("packages/me/a/receipt.json"), "").unwrap();
+    let text = w.ok(&["list"]);
+    assert!(text.contains("me/b v1") && text.matches("me/a/receipt.json is damaged").count() == 1, "{text}");
+    assert!(w.fails(&["remove", "b"]).contains("no telling what a package needs"));
+    assert_eq!((w.run("a"), w.run("b")), ("a".into(), "b".into()));
+    w.ok(&["install", "me/a"]);
+    assert!(w.ok(&["list"]).contains("me/a v1 [user] a"));
+    w.ok(&["remove", "a", "b"]);
+    assert!(is_empty(&w.store().join("packages")));
+}
+
+#[test]
+fn checksums_of_all_kinds() {
+    let w = World::new();
+    let archive = tarball(&["tool"], "x");
+    let sha512 = |data: &[u8]| Sha512::digest(data).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    for (i, (list, line)) in [
+        ("SHASUMS256.txt", format!("{}  {ASSET}", sha256(b"other"))),
+        ("checksum.txt", format!("SHA256 ({ASSET}) = {}", sha256(b"other"))),
+        ("SHA512SUMS", format!("{}  {ASSET}", sha512(b"other"))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let repo = format!("me/t{i}");
+        let publish = |line: &str| {
+            w.release(&repo, "v1", &[(ASSET, archive.clone(), Some(Value::Null)), (list, line.into(), None)]);
+        };
+        publish(&line);
+        assert!(w.fails(&["install", &repo]).contains("checksum mismatch"), "{list}");
+        publish(&line.replace(&sha256(b"other"), &sha256(&archive)).replace(&sha512(b"other"), &sha512(&archive)));
+        assert!(!w.ok(&["install", "--force", &repo]).contains("no checksum"), "{list}");
+    }
+}
+
+#[test]
+fn the_website_saves_requests() {
+    let w = World::new();
+    w.release("me/tool", "v1", &[(ASSET, tarball(&["tool"], "one"), None)]);
+    w.ok(&["install", "me/tool"]);
+    let latest = |tag: &str| {
+        let next = Some(format!("/me/tool/releases/tag/{tag}"));
+        w.routes.lock().unwrap().insert("/web/me/tool/releases/latest".into(), Response { body: Vec::new(), next });
+    };
+    latest("v1");
+    // Without an answer from the API, this only works if it does not ask.
+    let api = w.routes.lock().unwrap().remove("/repos/me/tool/releases/latest").unwrap();
+    let web = format!("{}/web", w.url);
+    let (success, text) = w.pkg_with(&["update"], &[("PKG_GITHUB_WEB", &web)]);
+    assert!(success && text.contains("v1 is up to date"), "{text}");
+
+    w.routes.lock().unwrap().insert("/repos/me/tool/releases/latest".into(), api);
+    w.release("me/tool", "v2", &[(ASSET, tarball(&["tool"], "two"), None)]);
+    latest("v2");
+    let (success, text) = w.pkg_with(&["update"], &[("PKG_GITHUB_WEB", &web)]);
+    assert!(success && text.contains("v1 -> v2"), "{text}");
+}
+
+#[test]
+fn builds_that_leave_something_running() {
+    let w = World::new();
+    let repo = w.repo("tool");
+    repo.write("tool", "#!/bin/sh\necho hi\n");
+    repo.write("Makefile", "all:\n\tsleep 60 &\n\ninstall:\n\tinstall -D tool $(PREFIX)/bin/tool\n");
+    repo.commit();
+    let start = std::time::Instant::now();
+    w.ok(&["install", repo.path()]);
+    assert!(start.elapsed().as_secs() < 30, "it waited for a process in the background");
+    assert_eq!(w.run("tool"), "hi");
+}
+
+#[test]
+fn switching_to_a_release_drops_unneeded_libraries() {
+    let w = World::new();
+    let [app, ..] = libraries(&w);
+    let clone = w.home.path().join("gitconfig");
+    let text = format!("[url \"{}/\"]\n\tinsteadOf = https://github.com/me/\n", app.dir.parent().unwrap().display());
+    fs::write(&clone, text).unwrap();
+    let env = [("GIT_CONFIG_GLOBAL", clone.to_str().unwrap())];
+    for name in ["app", "one", "two"] {
+        let source = app.dir.parent().unwrap().join(name);
+        std::os::unix::fs::symlink(&source, source.with_extension("git")).unwrap();
+    }
+    w.release("me/app", "v1", &[(ASSET, tarball(&["app"], "released"), None)]);
+    let (success, text) = w.pkg_with(&["install", "--build", "me/app", "--deps=auto"], &env);
+    assert!(success && w.ok(&["list"]).matches("automatic").count() == 2, "{text}");
+    let text = w.ok(&["install", "me/app"]);
+    assert_eq!((w.run("app"), w.ok(&["list"]).lines().count()), ("released".into(), 1), "{text}");
 }
 
 #[test]
@@ -1068,7 +1240,9 @@ fn updated_libraries_never_break_programs() {
     app.commit_program(&["two"]);
     let text = w.ok(&["update"]);
     assert!(text.contains("one") && text.contains("nothing needs it any more"), "{text}");
-    assert_eq!((w.run("app"), builds(&w)), ("5".into(), 2));
+    // With the one from before.
+    assert_eq!((w.run("app"), builds(&w)), ("5".into(), 3));
+    assert!(w.fails(&["rollback", "app"]).contains("that it used is gone"));
 }
 
 #[test]
@@ -1328,4 +1502,311 @@ fn the_user_knows_what_a_program_runs() {
     assert!(text.contains("already installed") && w.outside.path().join("bin/stamp").exists(), "{text}");
     w.ok(&["remove", "helper"]);
     w.ok(&["check"]);
+}
+
+/// Changes what the API says about the latest release of a project.
+fn edit_latest(w: &World, repo: &str, key: &str, value: Value) {
+    let mut routes = w.routes.lock().unwrap();
+    let response = routes.get_mut(&format!("/repos/{repo}/releases/latest")).unwrap();
+    let mut release: Value = serde_json::from_slice(&response.body).unwrap();
+    release[key] = value;
+    response.body = release.to_string().into_bytes();
+}
+
+#[test]
+fn going_back_to_the_version_before() {
+    let w = World::new();
+    let release = |tag: &str| w.release("me/tool", tag, &[(ASSET, tarball(&["tool"], tag), None)]);
+    release("v1");
+    w.ok(&["install", "me/tool"]);
+    assert!(w.fails(&["rollback", "tool"]).contains("no earlier version"));
+    release("v2");
+    w.ok(&["update"]);
+    assert!(w.ok(&["info", "tool"]).contains("before:     v1; to go back"));
+    assert!(w.ok(&["rollback", "tool"]).contains("v2 -> v1"));
+    assert_eq!(w.run("tool"), "v1");
+    assert!(w.ok(&["update"]).contains("is pinned") && w.run("tool") == "v1");
+    // And forward again.
+    w.ok(&["rollback", "tool"]);
+    assert_eq!(w.run("tool"), "v2");
+
+    w.ok(&["unpin", "tool"]);
+    release("v3");
+    w.ok(&["update"]);
+    assert_eq!((w.run("tool"), builds(&w)), ("v3".into(), 2), "only one earlier version stays");
+    assert!(w.ok(&["clean"]).contains("1 earlier version deleted"));
+    assert_eq!(builds(&w), 1);
+    assert!(w.fails(&["rollback", "tool"]).contains("no earlier version"));
+
+    // The same with builds.
+    w.ok(&["remove", "tool"]);
+    let repo = w.repo("made");
+    repo.commit_tool("one");
+    w.ok(&["install", repo.path()]);
+    repo.commit_tool("two");
+    w.ok(&["update"]);
+    w.ok(&["rollback", "made"]);
+    assert!(w.ok(&["list"]).contains("pinned]") && w.ok(&["check"]).contains("1 package checked"));
+    assert!(w.run("tool").starts_with("one "));
+}
+
+#[test]
+fn pinning() {
+    let w = World::new();
+    let repo = w.repo("made");
+    repo.commit_tool("one");
+    repo.git(&["tag", "v1"]);
+    w.ok(&["install", repo.path()]);
+    assert!(w.ok(&["pin", "made"]).contains("no longer be updated"));
+    repo.commit_tool("two");
+    assert!(w.ok(&["update"]).contains("0 updated"));
+    w.ok(&["unpin", "made"]);
+    assert!(w.ok(&["update"]).contains("1 updated"));
+    w.ok(&["install", &format!("{}@v1", repo.path())]);
+    assert!(w.ok(&["unpin", "made"]).contains("v1 is not a branch"));
+    assert!(w.ok(&["update"]).contains("1 updated"));
+}
+
+#[test]
+fn looking_before_updating() {
+    let w = World::new();
+    for name in ["a", "b", "c"] {
+        w.release(&format!("me/{name}"), "v1", &[(ASSET, tarball(&[name], "old"), None)]);
+        w.ok(&["install", &format!("me/{name}")]);
+    }
+    let repo = w.repo("made");
+    repo.commit_tool("one");
+    w.ok(&["install", repo.path()]);
+    assert!(w.ok(&["outdated"]).is_empty());
+    for name in ["a", "b"] {
+        w.release(&format!("me/{name}"), "v2", &[(ASSET, tarball(&[name], "new"), None)]);
+    }
+    repo.commit_tool("two");
+
+    let text = w.ok(&["outdated"]);
+    assert!(text.contains("me/a v1 -> v2 [user]\nme/b v1 -> v2 [user]\n") && text.contains("newer commits"), "{text}");
+    let found: Value = serde_json::from_str(&w.ok(&["outdated", "--json"])).unwrap();
+    assert_eq!((found[0]["name"].as_str(), found[0]["latest"].as_str()), (Some("me/a"), Some("v2")));
+    let text = w.ok(&["update", "--dry-run"]);
+    assert!(text.contains("me/b: v1 -> v2") && text.contains("3 packages to update; nothing has been"), "{text}");
+    assert_eq!((w.run("a"), w.run("tool").starts_with("one")), ("old".into(), true));
+
+    // One that cannot be downloaded does not hold up the others.
+    w.routes.lock().unwrap().remove(&format!("/dl/me/a/v2/{ASSET}")).unwrap();
+    let text = w.fails(&["update"]);
+    assert!(text.contains("cannot update me/a") && text.contains("2 updated"), "{text}");
+    assert_eq!((w.run("a"), w.run("b")), ("old".into(), "new".into()));
+}
+
+#[test]
+fn new_releases_can_wait() {
+    let w = World::new();
+    let now = Command::new("date").args(["-u", "+%Y-%m-%dT%H:%M:%SZ"]).output().unwrap().stdout;
+    let now = String::from_utf8(now).unwrap().trim().to_string();
+    let release = |tag: &str, time: &str| {
+        w.release("me/tool", tag, &[(ASSET, tarball(&["tool"], tag), None)]);
+        edit_latest(&w, "me/tool", "published_at", json!(time));
+    };
+    release("v1", &now);
+    assert!(w.fails(&["install", "me/tool", "--min-age", "7"]).contains("v1 is too new, wait 7 more days"));
+    release("v1", "2020-01-01T00:00:00Z");
+    w.ok(&["install", "me/tool", "--min-age", "7"]);
+    release("v2", &now);
+    let (success, text) = w.pkg_with(&["update"], &[("PKG_MIN_AGE", "7")]);
+    assert!(success && text.contains("stays for 7 more days") && w.run("tool") == "v1", "{text}");
+    // Unless the installed version is known to be bad.
+    w.advisories("me/tool", &[("CVE-1", "< 2", "2")]);
+    let text = w.ok(&["update", "--min-age", "7"]);
+    assert!(text.contains("fixes 1 known vulnerability") && w.run("tool") == "v2", "{text}");
+}
+
+#[test]
+fn projects_with_several_products() {
+    let w = World::new();
+    let publish = |tags: &[&str]| {
+        let mut all = Vec::new();
+        for tag in tags {
+            w.release("me/mono", tag, &[(ASSET, tarball(&["tool"], tag), None)]);
+            let routes = w.routes.lock().unwrap();
+            all.push(serde_json::from_slice::<Value>(&routes["/repos/me/mono/releases/latest"].body).unwrap());
+        }
+        let response = Response { body: json!(all).to_string().into_bytes(), next: None };
+        w.routes.lock().unwrap().insert("/repos/me/mono/releases".into(), response);
+    };
+    publish(&["lib/v9", "cli/v1"]);
+    w.ok(&["install", "me/mono", "--tags", "cli/"]);
+    assert_eq!(w.run("tool"), "cli/v1");
+    publish(&["lib/v10", "cli/v2", "cli/v1", "lib/v9"]);
+    assert!(w.ok(&["update"]).contains("cli/v1 -> cli/v2"));
+    assert!(w.ok(&["install", "me/mono"]).contains("already installed") && w.run("tool") == "cli/v2");
+    assert!(w.fails(&["install", "me/mono", "--tags", "gui/"]).contains("starts with 'gui/'"));
+}
+
+#[test]
+fn signatures() {
+    // From the tests of the library that checks them. The signed text is not a program, so even the
+    // right one does not get any further than that.
+    const KEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+    const SIGNATURE: &str = "untrusted comment: signature from minisign secret key\nRUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\ntrusted comment: timestamp:1633700835\tfile:test\tprehashed\nwLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==";
+    let w = World::new();
+    let release = |content: &str, signature: Option<&str>| {
+        let mut files = vec![("t-linux", content.as_bytes().to_vec(), None)];
+        files.extend(signature.map(|s| ("t-linux.minisig", s.as_bytes().to_vec(), None)));
+        w.release("me/tool", "v1", &files);
+    };
+    let install = ["install", "me/tool", "--key", KEY];
+    release("test", Some(SIGNATURE));
+    assert!(w.fails(&install).contains("no executables found"));
+    release("#!/bin/sh\n", Some(SIGNATURE));
+    assert!(w.fails(&install).contains("the signature of t-linux is not from the owner"));
+    release("#!/bin/sh\n", None);
+    assert!(w.fails(&install).contains("no signature for t-linux"));
+    assert!(w.fails(&["install", "me/tool", "--key", "nonsense"]).contains("neither a public key"));
+    assert!(w.ok(&["list"]).is_empty());
+}
+
+#[test]
+fn programs_that_say_what_is_in_them() {
+    let w = World::new();
+    let list = "path\tme/tool\nmod\tgithub.com/me/tool\t(devel)\t\ndep\tgolang.org/x/net\tv0.17.0\th1:x=\n";
+    let list = format!("{0}{list}{0}", "x".repeat(16));
+    let mut section = b"\xff Go buildinf:\x08\x02".to_vec();
+    section.resize(32, 0);
+    section.extend(b"\x06go1.26");
+    section.extend([(list.len() & 0x7f) as u8 | 0x80, (list.len() >> 7) as u8]);
+    section.extend(list.bytes());
+    let dir = w.outside.path();
+    fs::write(dir.join("section"), section).unwrap();
+    let mut objcopy = Command::new("objcopy");
+    objcopy.arg(format!("--add-section=.go.buildinfo={}", dir.join("section").display()));
+    assert!(objcopy.arg("/bin/true").arg(dir.join("program")).status().unwrap().success());
+    w.release("me/tool", "v1", &[("tool-linux", fs::read(dir.join("program")).unwrap(), None)]);
+
+    assert!(w.ok(&["install", "me/tool"]).contains("no known vulnerabilities, nor in 1 dependency"));
+    w.ok(&["remove", "tool"]);
+    let add = |path: &str, body: Value| {
+        let response = Response { body: body.to_string().into_bytes(), next: None };
+        w.routes.lock().unwrap().insert(path.into(), response);
+    };
+    add("osv golang.org/x/net 0.17.0", json!({ "vulns": [{ "id": "GO-1" }] }));
+    add(
+        "/v1/vulns/go-1",
+        json!({ "id": "GO-1", "summary": "It hangs", "affected": [{
+        "package": { "ecosystem": "Go", "name": "golang.org/x/net" },
+        "ranges": [{ "type": "SEMVER", "events": [{ "introduced": "0" }, { "fixed": "0.23.0" }] }],
+    }] }),
+    );
+    let text = w.fails(&["install", "me/tool"]);
+    assert!(text.contains("GO-1  It hangs (in golang.org/x/net 0.17.0, fixed in 0.23.0)"), "{text}");
+    assert!(w.ok(&["list"]).is_empty());
+    w.ok(&["install", "me/tool", "--allow-vulnerable"]);
+    assert!(w.ok(&["update"]).contains("1 package with known vulnerabilities"));
+}
+
+#[test]
+fn builds_cannot_get_at_the_users_files() {
+    let w = World::new();
+    let home = w.home.path();
+    fs::create_dir(home.join(".ssh")).unwrap();
+    fs::write(home.join(".ssh/id"), "secret").unwrap();
+    fs::write(home.join(".bashrc"), "mine").unwrap();
+    let repo = w.repo("tool");
+    repo.write(
+        "Makefile",
+        "install:\n\tmkdir -p $(PREFIX)/bin\n\techo temporary > $$(mktemp)\n\
+         \t-echo changed > $$HOME/.bashrc\n\
+         \t-echo changed > $$HOME/.cache/program\n\
+         \tprintf '#!/bin/sh\\necho \"%s\"\\n' \"read $$(cat $$HOME/.ssh/id)\" > $(PREFIX)/bin/tool\n\
+         \tchmod +x $(PREFIX)/bin/tool\n",
+    );
+    repo.commit();
+    w.ok(&["install", repo.path()]);
+    assert_eq!((w.run("tool"), fs::read_to_string(home.join(".bashrc")).unwrap()), ("read".into(), "mine".into()));
+    assert!(!home.join(".cache/program").exists());
+    w.ok(&["install", "--force", "--no-sandbox", repo.path()]);
+    assert_eq!(w.run("tool"), "read secret");
+    assert_eq!(fs::read_to_string(home.join(".bashrc")).unwrap(), "changed\n");
+}
+
+#[test]
+fn changed_files_are_noticed() {
+    let w = World::new();
+    w.release("me/tool", "v1", &[(ASSET, tarball(&["tool"], "one"), None)]);
+    w.ok(&["install", "me/tool"]);
+    w.ok(&["check"]);
+    fs::write(w.bin("tool"), "#!/bin/sh\necho other\n").unwrap();
+    assert!(w.fails(&["check"]).contains("t/bin/tool has been changed since it was installed"));
+    w.ok(&["install", "--force", "me/tool"]);
+    w.ok(&["check"]);
+    assert_eq!((w.run("tool"), builds(&w)), ("one".into(), 1));
+}
+
+#[test]
+fn finding_out_about_packages() {
+    let w = World::new();
+    w.release("me/tool", "v1", &[(ASSET, tarball(&["tool"], "one"), None)]);
+    let text = w.ok(&["info", "me/tool"]);
+    assert!(text.contains("me/tool (not installed)") && text.contains(&format!("would use:  {ASSET}")), "{text}");
+    w.ok(&["install", "me/tool"]);
+    let text = w.ok(&["info", "tool"]);
+    assert!(text.contains("for your user") && text.contains("commands:   tool"), "{text}");
+    let found: Value = serde_json::from_str(&w.ok(&["info", "--json", "tool"])).unwrap();
+    assert_eq!((&found[0]["version"], &found[0]["commands"]), (&json!("v1"), &json!(["tool"])));
+    let found: Value = serde_json::from_str(&w.ok(&["list", "--json"])).unwrap();
+    assert_eq!((&found[0]["name"], &found[0]["scope"]), (&json!("me/tool"), &json!("user")));
+    assert!(w.ok(&["which", "tool"]).starts_with("me/tool v1 [user] "));
+    assert!(w.fails(&["which", "nope"]).contains("no package has a command called 'nope'"));
+    assert!(w.ok(&["completions", "bash"]).contains("rollback"));
+
+    let add = |path: &str, body: Value| {
+        let response = Response { body: body.to_string().into_bytes(), next: None };
+        w.routes.lock().unwrap().insert(path.into(), response);
+    };
+    add(
+        "/search/repositories",
+        json!({ "items": [
+        { "full_name": "me/tool", "description": "A\u{1b}[31m tool", "stargazers_count": 5 },
+        { "full_name": "not a/name", "description": null, "stargazers_count": 9 },
+    ] }),
+    );
+    add("/projects", json!([{ "path_with_namespace": "g/s/lab", "description": null, "star_count": 7 }]));
+    let text = w.ok(&["search", "tool"]);
+    assert!(text.contains("gitlab.com/g/s/lab (7 stars)\n"), "{text}");
+    assert!(text.contains("me/tool [installed] (5 stars)\n    A [31m tool\n"), "{text}");
+    assert!(text.contains("cannot search codeberg.org") && !text.contains("not a"), "{text}");
+}
+
+#[test]
+fn moving_to_another_machine() {
+    let (w, other) = (World::new(), World::new());
+    for world in [&w, &other] {
+        world.release("me/latest", "v1", &[(ASSET, tarball(&["latest"], "x"), None)]);
+        world.release("me/pinned", "v2", &[(ASSET, tarball(&["pinned"], "new"), None)]);
+        world.release("me/pinned", "v1", &[(ASSET, tarball(&["pinned", "extra"], "old"), None)]);
+    }
+    let repo = w.repo("made");
+    repo.write(
+        "Makefile",
+        "install:\n\tmkdir -p $(PREFIX)/bin\n\techo '#!/bin/sh\necho $(WITH)' > $(PREFIX)/bin/made\n",
+    );
+    repo.write("made", "#!/bin/sh\n");
+    repo.write(
+        "Makefile",
+        "install:\n\tinstall -D made $(PREFIX)/bin/made\n\techo echo $(WITH) >> $(PREFIX)/bin/made\n",
+    );
+    repo.commit();
+    w.ok(&["install", "me/latest"]);
+    w.ok(&["install", "me/pinned@v1", "--bin", "pinned"]);
+    w.ok(&["install", repo.path(), "-o", "WITH=option"]);
+
+    let list = w.ok(&["export"]);
+    let file = other.home.path().join("list.json");
+    fs::write(&file, list.lines().filter(|l| !l.starts_with("warning")).collect::<String>()).unwrap();
+    other.release("me/latest", "v3", &[(ASSET, tarball(&["latest"], "newest"), None)]);
+    other.ok(&["import", file.to_str().unwrap()]);
+    assert_eq!([other.run("latest"), other.run("pinned"), other.run("made")], ["newest", "old", "option"]);
+    let text = other.ok(&["list"]);
+    assert!(text.contains("me/pinned v1 [user, pinned] pinned\n"), "{text}");
+    fs::write(&file, "{}").unwrap();
+    assert!(other.fails(&["import", file.to_str().unwrap()]).contains("not from `pkg export`"));
 }

@@ -1,7 +1,7 @@
-//! What a package adds to the desktop: entries for the application menu with their icons, and
-//! sessions for the login screen.
+//! What a package adds to the desktop and to shells: entries for the application menu with their
+//! icons, sessions for the login screen, manual pages and completions.
 //!
-//! These are files below `share`, which desktops only look for in a few places. So like commands,
+//! These are files below `share`, which others only look for in a few places. So like commands,
 //! they get linked from there.
 
 use std::{
@@ -20,14 +20,24 @@ use crate::extract::{self, Binary};
 pub const MENU: &str = "applications";
 const SESSIONS: [&str; 2] = ["wayland-sessions", "xsessions"];
 
-/// Directories below `share` that get linked, and the kinds of files in them.
-pub const DIRS: [(&str, &[&str]); 5] = [
+const MANUALS: &str = "man";
+const BASH: &str = "bash-completion/completions";
+const ZSH: &str = "zsh/site-functions";
+const FISH: &str = "fish/vendor_completions.d";
+
+/// Directories below `share` that get linked, and the kinds of files in them. No kinds means that
+/// anything goes.
+pub const DIRS: [(&str, &[&str]); 9] = [
     (MENU, &["desktop"]),
     ("icons/hicolor", &["png", "svg", "xpm"]),
     (SESSIONS[0], &["desktop"]),
     (SESSIONS[1], &["desktop"]),
     // Which programs a desktop uses to show file dialogs and the like.
     ("xdg-desktop-portal", &["conf"]),
+    (MANUALS, &[]),
+    (BASH, &[]),
+    (ZSH, &[]),
+    (FISH, &["fish"]),
 ];
 
 /// A file that others look for below `share`.
@@ -90,21 +100,23 @@ pub struct Place<'a> {
     pub binaries: &'a [Binary],
 }
 
-/// Finds what a package has for the desktop, and makes its entries run the installed commands.
+/// Finds what a package has for others to find, and makes its entries run the installed commands.
 /// `files` are not in their final place yet.
 pub fn prepare(files: &Path, place: &Place) -> Result<Vec<Shared>> {
     let files = files.canonicalize()?;
     let mut shared = Vec::new();
-    let Some(share) = share_dir(&files)? else { return Ok(shared) };
+    // Symlinks are fine, but not to something that is not part of the package.
+    let is_own = |path: &Path| path.canonicalize().is_ok_and(|real| real.starts_with(&files) && real.is_file());
+    let Some(share) = share_dir(&files)? else { return loose(&files, place, shared, is_own) };
     for (dir, extensions) in DIRS {
         let mut found = Vec::new();
         walk(&files.join(&share).join(dir), &mut |path| found.push(path.to_path_buf()))?;
         found.sort();
         for path in found {
-            let is_wanted = path.extension().is_some_and(|e| extensions.iter().any(|x| e == *x));
-            // Symlinks are fine, but not to something that is not part of the package.
-            let is_own = path.canonicalize().is_ok_and(|real| real.starts_with(&files) && real.is_file());
-            if !is_wanted || !is_own || path.to_str().is_none() {
+            let is_wanted =
+                extensions.is_empty() || path.extension().is_some_and(|e| extensions.iter().any(|x| e == *x));
+            let is_clean = path.to_str().is_some_and(|p| !p.contains(char::is_control));
+            if !is_wanted || !is_own(&path) || !is_clean {
                 continue;
             }
             if extensions == ["desktop"] {
@@ -118,7 +130,37 @@ pub fn prepare(files: &Path, place: &Place) -> Result<Vec<Shared>> {
             shared.push(Shared { name: path.strip_prefix(&share)?.to_path_buf(), path });
         }
     }
+    loose(&files, place, shared, is_own)
+}
+
+/// Adds manual pages and completions that are anywhere else, which is common in releases.
+fn loose(files: &Path, place: &Place, mut shared: Vec<Shared>, is_own: impl Fn(&Path) -> bool) -> Result<Vec<Shared>> {
+    let mut found = Vec::new();
+    walk(files, &mut |path| found.push(path.to_path_buf()))?;
+    found.sort();
+    for path in found.iter().filter(|p| is_own(p)) {
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = place.binaries.iter().find_map(|b| role(&file, &b.name));
+        if let Some(name) = name
+            && shared.iter().all(|s| s.name != name)
+        {
+            shared.push(Shared { name, path: path.strip_prefix(files)?.to_path_buf() });
+        }
+    }
     Ok(shared)
+}
+
+/// Where a file has to be, judging by its name, if it is about the given command.
+fn role(file: &str, command: &str) -> Option<PathBuf> {
+    if let Some(rest) = file.strip_prefix(command) {
+        return match rest {
+            ".1" | ".1.gz" => Some(Path::new(MANUALS).join("man1").join(file)),
+            ".bash" | ".bash-completion" | "-completion.bash" => Some(Path::new(BASH).join(command)),
+            ".fish" => Some(Path::new(FISH).join(file)),
+            _ => None,
+        };
+    }
+    (file.strip_prefix('_') == Some(command)).then(|| Path::new(ZSH).join(file))
 }
 
 /// The package's `share` directory, relative to `files`.
@@ -301,6 +343,40 @@ mod tests {
         assert!(lightdm_advice(lightdm, "[LightDM]\n#sessions-directory=/usr/local/share/x\n").is_some());
         assert!(lightdm_advice(lightdm, "sessions-directory=/a:/usr/local/share/wayland-sessions\n").is_none());
         assert!(lightdm_advice(Path::new("gdm.service"), "").is_none());
+    }
+
+    #[test]
+    fn manuals_and_completions() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [
+            "app-1.0/app",
+            "app-1.0/doc/app.1",
+            "app-1.0/doc/other.1",
+            "app-1.0/complete/_app",
+            "app-1.0/complete/app.bash",
+            "app-1.0/complete/app.fish",
+            "app-1.0/share/man/man5/app.conf.5.gz",
+            "app-1.0/share/bash-completion/completions/app",
+        ] {
+            let path = dir.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let binaries = [Binary { name: "app".into(), path: "app-1.0/app".into() }];
+        let place = Place { prefix: Path::new(PREFIX), bin_dir: Path::new("/b"), binaries: &binaries };
+        let mut found = prepare(dir.path(), &place).unwrap();
+        found.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<_> = found.iter().map(|s| (s.name.to_str().unwrap(), s.path.to_str().unwrap())).collect();
+        assert_eq!(
+            names,
+            [
+                ("bash-completion/completions/app", "app-1.0/share/bash-completion/completions/app"),
+                ("fish/vendor_completions.d/app.fish", "app-1.0/complete/app.fish"),
+                ("man/man1/app.1", "app-1.0/doc/app.1"),
+                ("man/man5/app.conf.5.gz", "app-1.0/share/man/man5/app.conf.5.gz"),
+                ("zsh/site-functions/_app", "app-1.0/complete/_app"),
+            ]
+        );
     }
 
     #[test]

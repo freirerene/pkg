@@ -26,6 +26,8 @@ pub enum Format {
     /// One executable, possibly compressed.
     Binary(Compression),
     AppImage,
+    /// A package of Debian, of which only the files are of interest.
+    Deb,
 }
 
 impl Format {
@@ -46,6 +48,7 @@ impl Format {
             (".tar", Format::Tar(None)),
             (".zip", Format::Zip),
             (".appimage", Format::AppImage),
+            (".deb", Format::Deb),
             (".gz", Format::Binary(Gzip)),
             (".xz", Format::Binary(Xz)),
             (".zst", Format::Binary(Zstd)),
@@ -78,6 +81,9 @@ fn has_foreign_extension(name: &str) -> bool {
 /// How well an asset fits. Fields are compared in order; lower is better.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
+    /// These expect to be in certain places and need packages that may go by another name here, so
+    /// anything else is better.
+    is_deb: bool,
     arch: u8,
     os: u8,
     /// Tokens that are neither platform, version nor project name: "debug", "server", ...
@@ -136,7 +142,7 @@ fn rank(asset: &Asset, repo: &str, tag: &str, host: &Platform) -> Option<Rank> {
         (_, None) => 1,
         _ => 2, // musl builds are normally static and run on glibc hosts.
     };
-    Some(Rank { arch: arch_rank, os: os_rank, extras, libc: libc_rank, format })
+    Some(Rank { is_deb: format == Format::Deb, arch: arch_rank, os: os_rank, extras, libc: libc_rank, format })
 }
 
 /// Picks the asset to install. `filter` is the user's `--asset`: an exact name or a substring.
@@ -184,7 +190,7 @@ pub fn select<'a>(release: &'a Release, repo: &str, filter: Option<&str>, host: 
             names(ties)
         );
     }
-    let same_build = |r: &Rank| (r.arch, r.os, r.extras) == (best.arch, best.os, best.extras);
+    let same_build = |r: &Rank| (r.is_deb, r.arch, r.os, r.extras) == (best.is_deb, best.arch, best.os, best.extras);
     Ok(ranked.iter().filter(|(r, _)| same_build(r)).map(|(_, a)| *a).collect())
 }
 
@@ -206,7 +212,9 @@ mod tests {
 
     fn release(tag: &str, names: &[&str]) -> Release {
         let assets = names.iter().map(|n| Asset { name: n.to_string(), ..Asset::default() }).collect();
-        Release { tag_name: tag.into(), assets }
+        let mut release = Release::default();
+        (release.tag_name, release.assets) = (tag.into(), assets);
+        release
     }
 
     /// Runs `select` and returns the chosen name, or the error text.
@@ -308,10 +316,17 @@ mod tests {
     }
 
     #[test]
-    fn sources_checksums_and_distro_packages_are_never_picked() {
-        let names = ["t-1.0.tar.gz", "t-linux-amd64.tar.gz.sha256", "t_linux_amd64.deb", "t-linux-amd64.sig"];
+    fn sources_and_checksums_are_never_picked() {
+        let names = ["t-1.0.tar.gz", "t-linux-amd64.tar.gz.sha256", "t_linux_amd64.rpm", "t-linux-amd64.sig"];
         let got = pick("t", "v1.0", &names, None, X64);
         assert!(got.contains("nothing that looks like"), "{got}");
+    }
+
+    #[test]
+    fn packages_of_debian_are_the_last_resort() {
+        let names = ["t-1.0.tar.gz", "t_1.0_amd64.deb", "t_1.0_arm64.deb", "t-static-linux-amd64.tar.gz"];
+        assert_eq!(pick("t", "v1.0", &names, None, X64), "t-static-linux-amd64.tar.gz");
+        assert_eq!(pick("t", "v1.0", &names[..3], None, X64), "t_1.0_amd64.deb");
     }
 
     #[test]

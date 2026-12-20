@@ -7,15 +7,20 @@ mod build;
 mod desktop;
 mod distro;
 mod elf;
+mod embedded;
 mod extract;
 mod forge;
 mod git;
 mod install;
 mod links;
 mod lockfile;
+mod manage;
+mod manifest;
 mod needs;
 mod platform;
 mod recipe;
+mod sandbox;
+mod show;
 mod source;
 mod spec;
 mod store;
@@ -26,9 +31,14 @@ mod vulns;
 
 use std::{path::PathBuf, process::ExitCode};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use anyhow::Result;
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum, builder::FalseyValueParser};
 
-use crate::{install::InstallOptions, store::Scope};
+use crate::{
+    install::{InstallOptions, Policy},
+    recipe::Choices,
+    store::Scope,
+};
 
 /// Install packages straight from git repositories.
 #[derive(Parser)]
@@ -52,12 +62,82 @@ enum Command {
         /// Update the system packages instead of those in your home directory (needs root)
         #[arg(short, long)]
         system: bool,
-        /// Update even if that introduces known vulnerabilities
+        /// Only say what would happen
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+        #[command(flatten)]
+        limits: Limits,
+    },
+    /// List packages of which there is a newer version
+    Outdated {
+        /// Only check system packages
+        #[arg(short, long)]
+        system: bool,
+        /// Print it in a form for other programs
+        #[arg(long)]
+        json: bool,
+    },
+    /// Go back to the version from before the last update, and stay there
+    Rollback {
+        /// A package as given to install, or just its name
+        #[arg(required = true, value_name = "PACKAGE")]
+        packages: Vec<String>,
+        /// Change system packages instead of those in your home directory (needs root)
+        #[arg(short, long)]
+        system: bool,
+        /// Go back even if that version has known vulnerabilities
         #[arg(long)]
         allow_vulnerable: bool,
-        #[command(flatten)]
-        missing: Missing,
     },
+    /// Keep packages at their version when updating
+    Pin(Named),
+    /// Let updates change packages again
+    Unpin(Named),
+    /// Search GitHub, GitLab and Codeberg
+    Search {
+        #[arg(required = true, value_name = "WORD")]
+        words: Vec<String>,
+        /// How many to show
+        #[arg(short, long, default_value_t = 10, value_parser = clap::value_parser!(u8).range(1..=50))]
+        limit: u8,
+        /// Print it in a form for other programs
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show details of a package, installed or not
+    Info {
+        /// A package as given to install, or just its name if it is installed
+        package: String,
+        /// Print it in a form for other programs
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show which package a command is from
+    Which { command: String },
+    /// Print a list of your packages for `import`
+    Export {
+        /// Of the system packages instead
+        #[arg(short, long)]
+        system: bool,
+    },
+    /// Install everything on a list from `export`
+    Import {
+        /// The file, or - for standard input
+        file: PathBuf,
+        /// Install for all users (needs root)
+        #[arg(short, long)]
+        system: bool,
+        #[command(flatten)]
+        limits: Limits,
+    },
+    /// Delete the earlier versions that are kept for `rollback`
+    Clean {
+        /// Of system packages (needs root)
+        #[arg(short, long)]
+        system: bool,
+    },
+    /// Print a completion script for a shell
+    Completions { shell: clap_complete::Shell },
     /// Check that everything installed is complete and finds the libraries it needs
     Check {
         /// Only check system packages
@@ -80,15 +160,50 @@ enum Command {
         /// Only show system packages
         #[arg(short, long)]
         system: bool,
+        /// Print it in a form for other programs
+        #[arg(long)]
+        json: bool,
     },
 }
 
 #[derive(Args)]
-struct Missing {
+struct Named {
+    /// A package as given to install, or just its name
+    #[arg(required = true, value_name = "PACKAGE")]
+    packages: Vec<String>,
+    /// Change system packages instead of those in your home directory (needs root)
+    #[arg(short, long)]
+    system: bool,
+}
+
+/// What installing and updating may do.
+#[derive(Args)]
+struct Limits {
     /// What to do about compilers, libraries and programs that are missing: ask whether to install
     /// them, or just do it
     #[arg(long, value_name = "HOW", env = "PKG_DEPS", default_value = "ask")]
     deps: Deps,
+    /// Go ahead even if that means new known vulnerabilities
+    #[arg(long)]
+    allow_vulnerable: bool,
+    /// Leave out releases until they have been out for so many days, unless they fix known
+    /// vulnerabilities
+    #[arg(long, value_name = "DAYS", env = "PKG_MIN_AGE", default_value_t = 0)]
+    min_age: u32,
+    /// Let builds read and change all of your files, not just compilers and caches
+    #[arg(long, env = "PKG_NO_SANDBOX", value_parser = FalseyValueParser::new())]
+    no_sandbox: bool,
+}
+
+impl Limits {
+    fn policy(&self) -> Policy {
+        Policy {
+            allow_vulnerable: self.allow_vulnerable,
+            auto: self.deps == Deps::Auto,
+            min_age: self.min_age.into(),
+            sandbox: !self.no_sandbox,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
@@ -121,67 +236,92 @@ struct InstallArgs {
     #[arg(short, long, value_name = "PROGRAM")]
     runtime: Vec<String>,
     #[command(flatten)]
-    missing: Missing,
+    limits: Limits,
     /// Reinstall if up to date, and replace existing commands of the same name
     #[arg(short, long)]
     force: bool,
-    /// Install even if there are known vulnerabilities
-    #[arg(long)]
-    allow_vulnerable: bool,
     /// Release file to use, by name or part of it, instead of detecting it
     #[arg(short, long, value_name = "NAME")]
     asset: Option<String>,
+    /// Only consider releases whose tags start with this, such as cli/, if the project has several
+    /// products
+    #[arg(short, long, value_name = "PREFIX")]
+    tags: Option<String>,
+    /// Public key of minisign, or a file with it, that this and all later releases have to be
+    /// signed with
+    #[arg(long, value_name = "KEY")]
+    key: Option<String>,
     /// Executable to install instead of detecting them (repeatable)
     #[arg(short, long, value_name = "NAME")]
     bin: Vec<String>,
 }
 
 fn main() -> ExitCode {
-    let scope = |system| if system { Scope::System } else { Scope::User };
-    let result = match Cli::parse().command {
-        Command::Install(args) => {
-            let InstallArgs {
-                packages,
-                system,
-                build,
-                option,
-                recipe,
-                runtime,
-                missing,
-                force,
-                allow_vulnerable,
-                asset,
-                bin,
-            } = args;
-            let build = build || recipe.is_some() || !option.is_empty();
-            let auto = missing.deps == Deps::Auto;
-            let options = InstallOptions {
-                build,
-                force,
-                allow_vulnerable,
-                asset,
-                bin,
-                recipe,
-                build_options: option,
-                runtime,
-                auto,
-            };
-            install::install(&packages, scope(system), &options)
-        }
-        Command::Update { packages, system, allow_vulnerable, missing } => {
-            install::update(&packages, scope(system), allow_vulnerable, missing.deps == Deps::Auto)
-        }
-        Command::Check { system: true } => install::check(&[Scope::System]),
-        Command::Check { system: false } => install::check(&[Scope::User, Scope::System]),
-        Command::Remove { packages, system } => install::remove(&packages, scope(system)),
-        Command::List { system: true } => install::list(&[Scope::System]),
-        Command::List { system: false } => install::list(&[Scope::User, Scope::System]),
-    };
-    match result {
+    match run(Cli::parse().command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            eprintln!("error: {}", install::describe(&error));
             ExitCode::FAILURE
         }
+    }
+}
+
+fn run(command: Command) -> Result<()> {
+    let scope = |system| if system { Scope::System } else { Scope::User };
+    let scopes = |system| if system { &[Scope::System][..] } else { &[Scope::User, Scope::System] };
+    match &command {
+        Command::Install(_)
+        | Command::Update { .. }
+        | Command::Rollback { .. }
+        | Command::Pin(_)
+        | Command::Unpin(_)
+        | Command::Import { .. }
+        | Command::Clean { .. }
+        | Command::Remove { .. } => {}
+        // The output of the others may go to something that stops reading, like `head`. Those
+        // above have to finish what they are doing.
+        // SAFETY: there are no other threads yet, and this is the default for any program.
+        _ => unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        },
+    }
+    match command {
+        Command::Install(args) => {
+            let options = InstallOptions {
+                build: args.build || args.recipe.is_some() || !args.option.is_empty(),
+                force: args.force,
+                asset: args.asset,
+                asset_version: None,
+                tag_prefix: args.tags,
+                key: args.key.as_deref().map(forge::parse_key).transpose()?,
+                bin: args.bin,
+                choices: Choices::new(args.recipe.as_deref(), &args.option)?,
+                runtime: args.runtime,
+            };
+            install::install(&args.packages, scope(args.system), &options, args.limits.policy())
+        }
+        Command::Update { packages, system, dry_run, limits } => {
+            install::update(&packages, scope(system), limits.policy(), dry_run)
+        }
+        Command::Outdated { system, json } => show::outdated(scopes(system), json),
+        Command::Rollback { packages, system, allow_vulnerable } => {
+            let policy = Policy { allow_vulnerable, auto: false, min_age: 0, sandbox: true };
+            manage::rollback(&packages, scope(system), policy)
+        }
+        Command::Pin(Named { packages, system }) => manage::pin(&packages, scope(system), true),
+        Command::Unpin(Named { packages, system }) => manage::pin(&packages, scope(system), false),
+        Command::Search { words, limit, json } => show::search(&words, limit.into(), json),
+        Command::Info { package, json } => show::info(&package, json),
+        Command::Which { command } => show::which(&command),
+        Command::Export { system } => manage::export(scope(system)),
+        Command::Import { file, system, limits } => manage::import(&file, scope(system), limits.policy()),
+        Command::Clean { system } => manage::clean(scope(system)),
+        Command::Completions { shell } => {
+            clap_complete::generate(shell, &mut Cli::command(), "pkg", &mut std::io::stdout());
+            Ok(())
+        }
+        Command::Check { system } => install::check(scopes(system)),
+        Command::Remove { packages, system } => install::remove(&packages, scope(system)),
+        Command::List { system, json } => show::list(scopes(system), json),
     }
 }

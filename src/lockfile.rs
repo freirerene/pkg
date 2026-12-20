@@ -12,6 +12,24 @@ use toml::{Table, Value};
 
 use crate::recipe::inside;
 
+/// Where a dependency has its name from, as OSV calls it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Ecosystem {
+    #[default]
+    #[serde(rename = "crates.io")]
+    CratesIo,
+    Go,
+}
+
+impl Ecosystem {
+    pub fn name(self) -> &'static str {
+        match self {
+            Ecosystem::CratesIo => "crates.io",
+            Ecosystem::Go => "Go",
+        }
+    }
+}
+
 /// Something that ends up in the program and that vulnerability databases could know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dependency {
@@ -20,6 +38,8 @@ pub struct Dependency {
     /// Set if it comes from a git repository instead of crates.io.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    #[serde(default)]
+    pub ecosystem: Ecosystem,
 }
 
 #[derive(Debug, Default)]
@@ -97,7 +117,7 @@ fn select(lockfile: &Lockfile, only_dev: &HashMap<String, BTreeSet<String>>) -> 
             .contains(&source.as_str());
         if is_public || commit.is_some() {
             let (name, version) = (package.name.clone(), package.version.clone());
-            result.known.push(Dependency { name, version, commit });
+            result.known.push(Dependency { name, version, commit, ecosystem: Ecosystem::CratesIo });
         } else {
             result.private += 1;
         }

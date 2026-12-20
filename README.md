@@ -14,10 +14,18 @@ pkg install me@nas:repos/tool.git             # a repository on another machine,
 sudo pkg install --system sharkdp/fd          # for all users, into /usr/local
 pkg update                                    # update everything, and check for vulnerabilities
 pkg update fd                                 # or just some packages
+pkg update --dry-run                          # only say what would happen
+pkg rollback fd                               # go back to the version from before
+pkg search find files                         # on GitHub, GitLab and Codeberg
+pkg info fd                                   # where it is from, its files, what needs it
 pkg list
 pkg check                                     # is everything complete and working?
 pkg remove fd
 ```
+
+There are also `pkg outdated`, `pkg which COMMAND`, `pkg pin` and `unpin`, `pkg export` and
+`import`, `pkg clean`, and `pkg completions SHELL`. `list`, `outdated`, `info` and `search` have
+`--json` for scripts.
 
 |               | user (default)       | `--system`           |
 |---------------|----------------------|----------------------|
@@ -41,6 +49,21 @@ CMake, Meson, Autotools and Make, and installs scripts as they are.
 - Building runs the project's own code. With sudo, cloning and building still happen as you, and
   only the result is installed as root. If your key is in an agent, use
   `sudo --preserve-env=SSH_AUTH_SOCK`.
+- URLs with a user name, token or password are refused, because they would be saved where everyone
+  can read them. So is `http://`, except for `localhost`.
+
+### What a build can do
+
+On Linux 6.2 or newer, builds run in a sandbox (Landlock). They can read the system, your compilers
+and git settings, and what other packages have installed. They can write to their own directory,
+`/tmp`, and where Cargo and Go keep downloads. They cannot open the rest of your files, such as SSH
+keys, documents or shell profiles.
+
+Builds also never get your `GITHUB_TOKEN` and the like, and cannot become root through sudo.
+
+The sandbox does not limit the network or processes that are already running, so it is no reason to
+build what you do not trust. If a build needs more, such as your SSH key for private dependencies
+or a Rust toolchain that rustup has yet to install, use `--no-sandbox` or set `PKG_NO_SANDBOX=1`.
 
 ### What is missing for building
 
@@ -126,6 +149,12 @@ ones. It leaves out crates that only tests need, bugs that only exist on other s
 notices such as that a crate is unmaintained. Without a `Cargo.lock`, the versions get decided
 while building, so the check happens after that and before installing.
 
+Programs written in Go contain a list of their modules, and so do those in Rust that were built
+with `cargo auditable`. `pkg` checks these too, for releases as well, between downloading and
+installing. It does not know whether a program uses the part of a module that has the bug. Go's
+standard library is not checked. For source builds, and whenever a token for the site is set,
+modules that may be private are left out.
+
 - `install` lists what it finds and asks whether to go on.
 - `update` checks the installed version again, even if there is no update, because most
   vulnerabilities are found after a release. It installs an update that has known vulnerabilities
@@ -133,8 +162,8 @@ while building, so the check happens after that and before installing.
 - Without a terminal to ask on, the answer is no. `--allow-vulnerable` skips the question.
 - If a source cannot be reached, `pkg` warns that the check is incomplete and continues.
 
-"No known vulnerabilities" only covers what has been reported. For releases, and for anything not
-written in Rust, it does not cover the libraries in the program.
+"No known vulnerabilities" only covers what has been reported. For anything not written in Rust or
+Go, and for most releases in Rust, it does not cover the libraries in the program.
 
 ## Updates
 
@@ -143,6 +172,30 @@ was installed with `@tag` or `@commit` is pinned: it is checked but not updated,
 it again without it. Packages built from source are rebuilt when their branch has moved. `--asset`,
 `--bin`, `--option` and `--recipe` are remembered. If a package fails to update, the others still
 do, and the exit status is non-zero.
+
+- `pkg pin` keeps a package at its version, and `pkg unpin` lets updates change it again.
+- `pkg rollback` goes back to the version before the last update and pins it. One earlier version
+  of each package is kept for that; `pkg clean` deletes them. Going back does not work if a library
+  that the earlier version used has been removed since.
+- `--min-age DAYS`, or `PKG_MIN_AGE`, skips releases until they have been out for that long, so that
+  others can notice a compromised one first. It makes an exception for a release that fixes known
+  vulnerabilities of the installed one. It does not apply to source builds.
+
+## Moving to another machine
+
+`pkg export > packages.json` writes down what you have installed and with which options. `pkg import
+packages.json` installs it elsewhere. Pinned packages get the same version, others the latest.
+
+## Manual pages and completions
+
+Manual pages and completions for bash, zsh and fish get linked into `~/.local/share`, or
+`/usr/local/share` with `--system`. In releases, `pkg` finds them by their name, such as `fd.1`,
+`fd.bash`, `_fd` or `fd.fish`. Only zsh does not look into your home directory by itself; for that,
+put this into `~/.zshrc`, before `compinit`:
+
+```sh
+fpath+=(~/.local/share/zsh/site-functions)
+```
 
 ## Menus and login screens
 
@@ -169,13 +222,15 @@ told where to look, and `pkg` says how.
   the distribution, or the other way around, `pkg` says so.
 - Upgrading the distribution can take away a library that a program uses. `pkg check` finds
   that, and `pkg update` rebuilds the program.
+- `pkg check` also finds files that have been changed since they were installed.
 - If `pkg` gets interrupted, the next run cleans up.
 
 ## How it picks what to install
 
 `pkg` reads architecture and libc from the file names of a release and takes the best match for
 your machine. It supports `.tar.{gz,xz,zst,bz2}`, `.zip`, AppImages and bare executables, and
-links the executables it finds in there. If one turns out not to run on your distribution, for
+links the executables it finds in there. It takes a `.deb` only if there is nothing else, as these
+often expect to be in `/usr`. If one turns out not to run on your distribution, for
 example because it needs a newer glibc, `pkg` tries the static (musl) build if there is one.
 
 If it cannot decide, it says so and lists the options:
@@ -183,21 +238,33 @@ If it cannot decide, it says so and lists the options:
 - `--asset NAME` picks the release file, by name or part of it
 - `--bin NAME` picks the executable (repeatable)
 
+If a project releases several products, `--tags cli/` only considers releases whose tags start with
+`cli/`, also for updates.
+
 ## Verification
 
 Downloads are checked against the SHA-256 that the site reports, or else a checksum file in the
-release. A mismatch aborts the installation; if there is no checksum, `pkg` warns and continues.
-This catches corrupted downloads, but not a compromised repository: only install what you trust.
+release (SHA-256 or SHA-512). A mismatch aborts the installation; if there is no checksum, `pkg`
+warns and continues. This catches corrupted downloads, but not a compromised repository: only
+install what you trust.
+
+Some projects sign their releases with [minisign](https://jedisct1.github.io/minisign/). With
+`--key KEY`, the public key or a file with it, `pkg` only installs files that have a valid
+`.minisig` next to them. It remembers the key, so this goes for all updates as well, until you
+remove the package.
 
 ## Environment
 
 - `GITHUB_TOKEN` or `GH_TOKEN`: raises GitHub's rate limit and gives access to private
-  repositories. Without one you get 60 requests per hour, and each package takes at least two to
-  install or update. With sudo, use `sudo --preserve-env=GITHUB_TOKEN`.
+  repositories. Without one you get 60 requests per hour. Installing a package takes at least two,
+  and checking one for updates takes one. With sudo, use `sudo --preserve-env=GITHUB_TOKEN`.
 - `GITLAB_TOKEN`, `CODEBERG_TOKEN`: the same for GitLab and Codeberg.
 - `PKG_DEPS`: `auto` or `ask`, the default for `--deps`.
+- `PKG_MIN_AGE`, `PKG_NO_SANDBOX`: the defaults for `--min-age` and `--no-sandbox`.
 - `PKG_DISTRO`: the package manager to use (`dnf`, `apt`, `pacman`, `zypper`, `apk`), or `none`.
 - `PKG_GITHUB_API`, `PKG_GITLAB_API`, `PKG_CODEBERG_API`, `PKG_OSV_API`: alternative API URLs.
+  If one of them starts with `http://`, downloads may use that, too. `PKG_GITHUB_WEB` is the website
+  that goes with the first.
 
 ## Building pkg itself
 

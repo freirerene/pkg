@@ -36,7 +36,14 @@ impl Version {
             None if rest.is_empty() || PRE_RELEASES.iter().any(|p| rest.starts_with(p)) => rest,
             None => return None,
         };
-        Some(Version { numbers, pre: parts(pre)? })
+        let pre = parts(pre)?;
+        // "7.1.1-43" comes after "7.1.1", not before.
+        let is_revision = !pre.is_empty() && pre.iter().all(|p| matches!(p, Part::Number(_)));
+        if is_revision {
+            let revision = pre.iter().filter_map(|p| if let Part::Number(n) = p { Some(*n) } else { None });
+            return Some(Version { numbers: numbers.into_iter().chain(revision).collect(), pre: Vec::new() });
+        }
+        Some(Version { numbers, pre })
     }
 
     pub fn is_pre_release(&self) -> bool {
@@ -190,7 +197,19 @@ mod tests {
 
     #[test]
     fn ordering() {
-        let sorted = ["0.9", "1.0-alpha", "1.0-beta.2", "1.0.0-rc2", "1.0rc10", "1.0", "1.0.1", "1.10", "2026.12.14"];
+        let sorted = [
+            "0.9",
+            "1.0-alpha",
+            "1.0-beta.2",
+            "1.0.0-rc2",
+            "1.0rc10",
+            "1.0",
+            "1.0-1",
+            "1.0-12",
+            "1.0.13",
+            "1.10",
+            "2026.12.14",
+        ];
         for pair in sorted.windows(2) {
             assert!(v(pair[0]) < v(pair[1]), "{} < {}", pair[0], pair[1]);
         }

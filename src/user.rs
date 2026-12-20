@@ -7,19 +7,21 @@ use std::{
     env, fs, io,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 use anyhow::{Context, Result, bail};
 
-use crate::store::Scope;
+use crate::{forge::TOKENS, store::Scope};
 
+#[derive(Clone)]
 pub struct Invoker {
     home: PathBuf,
     /// Set if we are root on behalf of someone else.
     identity: Option<Identity>,
 }
 
+#[derive(Clone)]
 struct Identity {
     name: String,
     uid: u32,
@@ -29,11 +31,8 @@ struct Identity {
 
 impl Invoker {
     pub fn detect() -> Result<Self> {
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let is_root = unsafe { libc::geteuid() } == 0;
-        let caller = ["SUDO_USER", "DOAS_USER"].iter().find_map(|v| env::var(v).ok()).filter(|u| u != "root");
-        match caller {
-            Some(name) if is_root => {
+        match caller() {
+            Some(name) => {
                 // Failing beats quietly building as root.
                 Self::lookup(&name).with_context(|| format!("cannot switch to user {name} for building"))
             }
@@ -66,6 +65,15 @@ impl Invoker {
             .map(|g| g.parse().context("unexpected output from id"))
             .collect::<Result<_>>()?;
         Ok(Invoker { home: fields[5].into(), identity: Some(Identity { name: name.into(), uid, gid, groups }) })
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Whether there is nobody else to run things as.
+    pub fn is_root(&self) -> bool {
+        is_root() && self.identity.is_none()
     }
 
     /// Prepares to run a program as the user.
@@ -108,6 +116,27 @@ impl Invoker {
         command
     }
 
+    /// Prepares to run a program that does what the files of a project tell it to. That is not to be
+    /// trusted with more than building takes.
+    pub fn build_command(&self, program: &str) -> Command {
+        let mut command = self.command(program);
+        for variable in TOKENS {
+            command.env_remove(variable);
+        }
+        // SAFETY: as above, this is a single system call.
+        unsafe {
+            command.pre_exec(|| {
+                // Sudo remembers for a while that it has seen the password, and we may have just
+                // run it to install what is missing. With this, it no longer makes anyone root.
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command
+    }
+
     /// An empty directory of the user's for cloning and building. Not in /tmp, which is often
     /// too small or mounted noexec.
     ///
@@ -117,9 +146,9 @@ impl Invoker {
         let cache = xdg.filter(|_| self.identity.is_none()).unwrap_or_else(|| self.home.join(".cache"));
         let dir = cache.join("pkg").join(if scope == Scope::System { "build-system" } else { "build-user" });
         // There may be one left from an interrupted run.
-        remove(&dir)?;
+        self.remove_dir(&dir)?;
         self.make_dir(&dir)?;
-        Ok(WorkDir(dir))
+        Ok(WorkDir { path: dir, user: self.clone() })
     }
 
     /// Creates a directory, and those above it, that belongs to the user.
@@ -131,11 +160,16 @@ impl Invoker {
         Ok(())
     }
 
-    /// Deletes a directory below the work directory, with no more rights than the user has.
+    /// Deletes the work directory or something in it, with no more rights than the user has.
     pub fn remove_dir(&self, dir: &Path) -> Result<()> {
-        if dir.symlink_metadata().is_ok() {
-            let status = self.command("rm").arg("-rf").arg("--").arg(dir).status().context("cannot run rm")?;
-            if !status.success() {
+        if dir.symlink_metadata().is_err() {
+            return Ok(());
+        }
+        let remove = || self.command("rm").arg("-rf").arg("--").arg(dir).stderr(Stdio::null()).status();
+        if !remove().context("cannot run rm")?.success() {
+            // Some builds leave directories that nobody may change.
+            let _ = self.command("chmod").args(["-R", "u+rwX", "--"]).arg(dir).stderr(Stdio::null()).status();
+            if !remove()?.success() {
                 bail!("cannot delete {}", dir.display());
             }
         }
@@ -143,26 +177,33 @@ impl Invoker {
     }
 }
 
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// Who called us through sudo or doas, if that has made us root.
+pub fn caller() -> Option<String> {
+    let name = ["SUDO_USER", "DOAS_USER"].iter().find_map(|v| env::var(v).ok());
+    name.filter(|u| u != "root" && is_root())
+}
+
 /// Deleted on drop.
-pub struct WorkDir(PathBuf);
+pub struct WorkDir {
+    path: PathBuf,
+    user: Invoker,
+}
 
 impl WorkDir {
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        if let Err(error) = remove(&self.0) {
+        if let Err(error) = self.user.remove_dir(&self.path) {
             eprintln!("warning: {error:#}");
         }
-    }
-}
-
-fn remove(dir: &Path) -> Result<()> {
-    match fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).context(format!("cannot delete {}", dir.display())),
-        _ => Ok(()),
     }
 }

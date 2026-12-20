@@ -204,12 +204,19 @@ impl Spec {
             "https" | "http" => {}
             _ => bail!("'{scheme}' URLs are not supported; use https or ssh"),
         }
-        if authority.rsplit_once('@').is_some_and(|(user, _)| user.contains(':')) {
-            // It would end up in the receipt, which everyone can read.
-            bail!("it contains a password; set up a git credential helper instead");
+        if authority.contains('@') {
+            // Where others have a user name, sites accept a token. It would end up in the receipt,
+            // which everyone can read.
+            bail!("it contains a user name, token or password; set up a git credential helper instead");
         }
         if let Some(host) = Host::from_domain(authority) {
             return Self::forge(host, path, None);
+        }
+        let is_here = ["localhost", "127.0.0.1", "[::1]"]
+            .iter()
+            .any(|h| authority.strip_prefix(h).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')));
+        if scheme == "http" && !is_here {
+            bail!("anyone on the way could change what comes through http; use https or ssh");
         }
         let (path, reference) = split_reference(path);
         Self::git(format!("{scheme}://{authority}/{path}"), reference)
@@ -352,6 +359,7 @@ mod tests {
             ("ssh://me@nas:2222/srv/tool.git/", "ssh://me@nas:2222/srv/tool.git"),
             ("https://git.example.com/a/tool.git", "https://git.example.com/a/tool.git"),
             ("nas:/volume/@home/tool", "nas:/volume/@home/tool"),
+            ("http://localhost:3000/a/tool", "http://localhost:3000/a/tool"),
         ] {
             assert_eq!(ok(input), (url.into(), None, url.into()), "{input}");
             assert_eq!(Spec::parse(input).unwrap().origin.name(), "tool");
@@ -402,6 +410,9 @@ mod tests {
             "gitlab.com/o",
             "git.example.com/a/b",
             "https://me:secret@git.example.com/r",
+            "https://token@github.com/o/r",
+            "http://git.example.com/a/r",
+            "http://localhost.example.com/r",
             "ext::sh -c x",
             "ftp://host/r",
             "-oProxyCommand=x:r",

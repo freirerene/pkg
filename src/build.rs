@@ -4,9 +4,10 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fmt, fs,
-    io::{self, BufRead, BufReader, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
+    os::fd::{AsRawFd, OwnedFd},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
 };
 
@@ -16,11 +17,13 @@ use crate::{
     extract,
     platform::Platform,
     recipe::{Recipe, System},
+    sandbox::Sandbox,
     user::Invoker,
 };
 
 pub struct Build<'a> {
     pub user: &'a Invoker,
+    pub sandbox: Option<&'a Sandbox>,
     /// The directory to build. Gets modified.
     pub source: &'a Path,
     /// Where to put the results. Does not exist yet.
@@ -110,17 +113,21 @@ impl Build<'_> {
         command.arg("--message-format=json-render-diagnostics").stdout(Stdio::piped()).stderr(Stdio::piped());
         announce(&command);
         let mut child = command.spawn().map_err(|e| explain(&command, e))?;
-        let errors = child.stderr.take().expect("stderr is piped");
-        let log = thread::spawn(|| tee(errors, io::stderr()));
-        let mut executables = Vec::new();
-        for line in BufReader::new(child.stdout.take().expect("stdout is piped")).lines() {
-            let message: serde_json::Value = serde_json::from_str(&line?).unwrap_or_default();
-            executables.extend(message["executable"].as_str().map(PathBuf::from));
+        let errors = child.stderr.take().expect("stderr is piped").into();
+        let messages = child.stdout.take().expect("stdout is piped").into();
+        let (mut log, mut text) = (Log::default(), Vec::new());
+        let status = follow(
+            &mut child,
+            [
+                (messages, &mut |bytes| text.extend_from_slice(bytes)),
+                (errors, &mut |bytes| log.tee(bytes, io::stderr())),
+            ],
+        )?;
+        if !status.success() {
+            return Err(Failure { message: "cargo build failed".into(), log: log.text() }.into());
         }
-        let log = log.join().unwrap_or_default();
-        if !child.wait()?.success() {
-            return Err(Failure { message: "cargo build failed".into(), log }.into());
-        }
+        let messages = text.split(|&b| b == b'\n').filter_map(|l| serde_json::from_slice::<serde_json::Value>(l).ok());
+        let executables: Vec<_> = messages.filter_map(|m| m["executable"].as_str().map(PathBuf::from)).collect();
         self.collect(&executables)
     }
 
@@ -240,7 +247,10 @@ impl Build<'_> {
     }
 
     fn tool<S: AsRef<OsStr>>(&self, program: &str, args: impl IntoIterator<Item = S>) -> Command {
-        let mut command = self.user.command(program);
+        let mut command = self.user.build_command(program);
+        if let Some(sandbox) = self.sandbox {
+            sandbox.confine(&mut command, Some(self.prefix));
+        }
         // We have to understand the errors.
         command.current_dir(self.source).args(args).env("LC_ALL", "C.UTF-8").envs(&self.recipe.env);
         self.paths.apply(&mut command);
@@ -360,29 +370,75 @@ fn run(mut command: Command) -> Result<()> {
     let mut child = command.spawn().map_err(|e| explain(&command, e))?;
     // It holds on to its end of the pipe, which would keep us waiting for more.
     drop(command);
-    let log = tee(reader, io::stdout());
-    if !child.wait()?.success() {
-        return Err(Failure { message: format!("{program} failed"), log }.into());
+    let mut log = Log::default();
+    if !follow(&mut child, [(reader.into(), &mut |bytes| log.tee(bytes, io::stdout()))])?.success() {
+        return Err(Failure { message: format!("{program} failed"), log: log.text() }.into());
     }
     Ok(())
 }
 
-/// Copies everything to `output`, and returns the end of it.
-fn tee(mut from: impl Read, mut output: impl Write) -> String {
-    const KEPT: usize = 1 << 20;
-    let mut log = Vec::new();
-    let mut buffer = [0; 8192];
-    while let Ok(n) = from.read(&mut buffer) {
-        if n == 0 {
-            break;
-        }
-        let _ = output.write_all(&buffer[..n]).and_then(|()| output.flush());
-        log.extend_from_slice(&buffer[..n]);
-        if log.len() > 2 * KEPT {
-            log.drain(..log.len() - KEPT);
+/// The end of what a command has written.
+#[derive(Default)]
+struct Log(Vec<u8>);
+
+impl Log {
+    fn tee(&mut self, bytes: &[u8], mut output: impl Write) {
+        const KEPT: usize = 1 << 20;
+        let _ = output.write_all(bytes).and_then(|()| output.flush());
+        self.0.extend_from_slice(bytes);
+        if self.0.len() > 2 * KEPT {
+            self.0.drain(..self.0.len() - KEPT);
         }
     }
-    String::from_utf8_lossy(&log).into_owned()
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0).into_owned()
+    }
+}
+
+type Sink<'a> = &'a mut dyn FnMut(&[u8]);
+
+/// Passes on what a command writes until it is done. That is not when its output ends, because it
+/// can leave something running in the background that keeps the other end of the pipe.
+fn follow<const N: usize>(child: &mut Child, pipes: [(OwnedFd, Sink); N]) -> Result<ExitStatus> {
+    // More than fits into a pipe, so anything after that is not from the command itself.
+    const MAX_LEFT: usize = 1 << 20;
+    let mut pipes = pipes.map(|(pipe, sink)| (Some(fs::File::from(pipe)), sink));
+    let mut status = None;
+    let mut left = 0;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        if pipes.iter().all(|(pipe, _)| pipe.is_none()) {
+            return Ok(child.wait()?);
+        }
+        status = if status.is_some() { status } else { child.try_wait()? };
+        // Negative ones get ignored.
+        let descriptor = |pipe: &Option<fs::File>| pipe.as_ref().map_or(-1, |p| p.as_raw_fd());
+        let poll = |pipe| libc::pollfd { fd: descriptor(pipe), events: libc::POLLIN, revents: 0 };
+        let mut polled = pipes.each_ref().map(|(pipe, _)| poll(pipe));
+        // SAFETY: the pointer and length are those of an array that outlives the call.
+        let ready = unsafe { libc::poll(polled.as_mut_ptr(), N as _, if status.is_some() { 0 } else { 100 }) };
+        if ready < 0 && io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return Err(io::Error::last_os_error()).context("cannot wait for output");
+        }
+        if let Some(status) = status.filter(|_| ready == 0 || left > MAX_LEFT) {
+            return Ok(status);
+        }
+        for ((pipe, sink), polled) in pipes.iter_mut().zip(polled) {
+            if ready > 0
+                && polled.revents != 0
+                && let Some(file) = pipe
+            {
+                match file.read(&mut buffer) {
+                    Ok(0) | Err(_) => *pipe = None,
+                    Ok(n) => {
+                        sink(&buffer[..n]);
+                        left += if status.is_some() { n } else { 0 };
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn explain(command: &Command, error: io::Error) -> anyhow::Error {
