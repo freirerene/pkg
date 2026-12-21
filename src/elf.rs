@@ -294,6 +294,18 @@ impl Loader {
         found.chain(missing.into_iter().map(|name| (name, None))).collect()
     }
 
+    /// The libraries that a file asks for itself and that are found, as opposed to those that it
+    /// gets because they need them in turn.
+    pub fn needed(&self, file: &Path) -> Vec<PathBuf> {
+        let Some(elf) = self.read(file) else { return Vec::new() };
+        let is_native = self.native.as_ref().is_none_or(|n| (n.is_64, n.machine) == (elf.is_64, elf.machine));
+        if elf.interpreter.is_none() && !is_native {
+            return Vec::new();
+        }
+        let (objects, _) = self.load(file, elf);
+        objects.into_iter().filter(|o| o.parent == Some(0)).map(|o| o.path).collect()
+    }
+
     /// Loads a file with everything that it needs. Also returns the names of what is missing.
     fn load(&self, file: &Path, elf: Rc<Elf>) -> (Vec<Object>, Vec<String>) {
         let path = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());

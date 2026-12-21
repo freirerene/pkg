@@ -28,6 +28,7 @@ mod supply;
 mod user;
 mod version;
 mod vulns;
+mod watch;
 
 use std::{path::PathBuf, process::ExitCode};
 
@@ -267,8 +268,6 @@ fn main() -> ExitCode {
 }
 
 fn run(command: Command) -> Result<()> {
-    let scope = |system| if system { Scope::System } else { Scope::User };
-    let scopes = |system| if system { &[Scope::System][..] } else { &[Scope::User, Scope::System] };
     match &command {
         Command::Install(_)
         | Command::Update { .. }
@@ -285,6 +284,49 @@ fn run(command: Command) -> Result<()> {
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         },
     }
+    let (watched, changes, quiet) = watched(&command);
+    let result = execute(command);
+    for scope in watched {
+        // Only ever an extra.
+        let _ = watch::notice(scope, changes, quiet);
+    }
+    result
+}
+
+/// The stores that a command is about, to warn about packages there that the system has broken.
+/// Also whether the command changes them, and whether it is up to the command to say so.
+fn watched(command: &Command) -> (Vec<Scope>, bool, bool) {
+    let scope = |system| if system { Scope::System } else { Scope::User };
+    let both = || vec![Scope::User, Scope::System];
+    let (scopes, changes) = match command {
+        Command::Install(InstallArgs { system, .. })
+        | Command::Rollback { system, .. }
+        | Command::Import { system, .. }
+        | Command::Clean { system }
+        | Command::Remove { system, .. } => (vec![scope(*system)], true),
+        Command::Update { system, dry_run, .. } => (vec![scope(*system)], !dry_run),
+        Command::Pin(Named { system, .. }) | Command::Unpin(Named { system, .. }) | Command::Export { system } => {
+            (vec![scope(*system)], false)
+        }
+        Command::Outdated { system: true, .. } | Command::List { system: true, .. } => (vec![Scope::System], false),
+        Command::Outdated { .. }
+        | Command::List { .. }
+        | Command::Search { .. }
+        | Command::Info { .. }
+        | Command::Which { .. } => (both(), false),
+        // It says all there is to say.
+        Command::Check { .. } | Command::Completions { .. } => (Vec::new(), false),
+    };
+    // Only where it can keep track: root's own packages are not those of the user who called sudo.
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let scopes = scopes.into_iter().filter(|s| if *s == Scope::System { is_root } else { user::caller().is_none() });
+    (scopes.collect(), changes, matches!(command, Command::Update { .. }))
+}
+
+fn execute(command: Command) -> Result<()> {
+    let scope = |system| if system { Scope::System } else { Scope::User };
+    let scopes = |system| if system { &[Scope::System][..] } else { &[Scope::User, Scope::System] };
     match command {
         Command::Install(args) => {
             let options = InstallOptions {

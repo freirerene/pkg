@@ -27,13 +27,14 @@ use crate::{
     lockfile::Dependency,
     platform::Platform,
     recipe::{self, Choices},
-    source::{Builder, Target, warn_about_shadows},
+    source::{self, Builder, Target, warn_about_shadows},
     spec::{Host, Origin, Spec},
     store::{Receipt, Scope, Source, Store},
     supply::{self, Supplier},
     user::Invoker,
     version::{self, Version},
     vulns::{self, Checker, Report, Revision},
+    watch,
 };
 
 /// What goes for everything that a command does.
@@ -909,16 +910,7 @@ fn update_build(
 
 /// Why an installed package cannot work, for example after an upgrade of the distribution.
 fn library_problem(receipt: &Receipt, store: &Store) -> Result<Option<String>> {
-    let files = store.files_dir(&receipt.origin, &receipt.build);
-    if !files.is_dir() {
-        return Ok(Some(format!("{} is missing", files.display())));
-    }
-    if matches!(receipt.source, Source::Build { .. }) {
-        return Ok(links::inspect(&files, store.root())?.problem());
-    }
-    // Releases may come with extras that have never worked here, so only the commands count.
-    let loader = Loader::new();
-    Ok(receipt.binaries.iter().find_map(|b| loader.obstacle(&files.join(&b.path))))
+    Ok(watch::examine(receipt, store)?.0)
 }
 
 fn announce_fixes(name: &Origin, current: &Report, report: &Report) {
@@ -1043,11 +1035,17 @@ pub fn check(scopes: &[Scope]) -> Result<()> {
             }
             checked += 1;
             broken += usize::from(!problems.is_empty());
-            for problem in problems {
+            for problem in &problems {
                 println!("{}: {problem}", receipt.origin);
             }
             if let Some(outdated) = store.outdated_use(&receipt)? {
                 println!("{}: works, but uses an older build of {outdated}", receipt.origin);
+            }
+            if problems.is_empty() && matches!(receipt.source, Source::Build { .. }) {
+                let links = links::inspect(&store.files_dir(&receipt.origin, &receipt.build), store.root())?;
+                if let Some(copy) = source::system_copy(&store, &receipt, &links)? {
+                    println!("{}: works, but {copy}; `pkg update` changes that", receipt.origin);
+                }
             }
             if receipt.automatic && store.dependents(&receipt.origin)?.is_empty() {
                 println!("{}: not needed by anything; to remove it, run: pkg remove {0}", receipt.origin);

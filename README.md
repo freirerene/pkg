@@ -75,6 +75,13 @@ gets them, and tries again:
    `hyprutils` than most distributions have, so that gets built from `hyprwm/hyprutils`. These come
    in their latest release, and as packages of their own that are marked as automatic.
 
+Once `pkg` has built libraries of an owner, such as those of `hyprwm`, that owner's projects come
+first, and any that it has built already are used as they are. Building `hyprwm/hyprpicker` after
+Hyprland uses the same `hyprutils` as Hyprland, instead of installing the distribution's. Mixing the
+two is what makes a program load two versions of the same library, and the distribution's own
+updates would then break it as well. A program that was built with the distribution's copy before
+`pkg` had its own gets built again with that one by `pkg update`; `pkg check` says which.
+
 Distributions name Lua's pkg-config file differently, for example `lua5.5` on Debian and `lua` on
 Fedora. If a project asks for a name that your system does not use, `pkg` gives that name to the
 Lua you have, as long as it is the same version, for its own builds only.
@@ -224,8 +231,12 @@ told where to look, and `pkg` says how.
   that needs them.
 - Two packages cannot have the same command, unless you use `--force`. If a command hides one of
   the distribution, or the other way around, `pkg` says so.
-- Upgrading the distribution can take away a library that a program uses. `pkg check` finds
-  that, and `pkg update` rebuilds the program.
+- Upgrading the distribution can take away a library that a program uses, as it does when a
+  newer version of the library has another file name. `pkg` keeps track of the libraries of the
+  system that its packages load. When any of those has changed, it looks at those packages after
+  whatever command you run next, and warns about each one that no longer works, until `pkg update`
+  has rebuilt it. For the packages of all users, that happens when you run it as root, such as
+  with `sudo pkg update --system`.
 - `pkg check` also finds files that have been changed since they were installed.
 - If `pkg` gets interrupted, the next run cleans up.
 

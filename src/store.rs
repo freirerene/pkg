@@ -151,6 +151,10 @@ pub enum Source {
         /// What it was built from, as far as known, to look for vulnerabilities again.
         #[serde(default)]
         dependencies: Vec<Dependency>,
+        /// Our builds of libraries that were there, of which it took the system's copies anyway.
+        /// Building it again would not change that.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        passed_over: Vec<Origin>,
     },
 }
 
@@ -581,6 +585,20 @@ impl Store {
         self.write(DISTRO, &known)
     }
 
+    /// The libraries of the system that packages load, as they were when all of them last worked.
+    pub fn system_state(&self) -> Result<Option<BTreeMap<PathBuf, String>>> {
+        match fs::read(self.root.join(SYSTEM)) {
+            // Then it is time to look again.
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("cannot read {SYSTEM}")),
+        }
+    }
+
+    pub fn record_system_state(&self, state: &BTreeMap<PathBuf, String>) -> Result<()> {
+        self.write(SYSTEM, state)
+    }
+
     /// Packages of the distribution that we installed for something that is gone.
     pub fn unneeded_distro_packages(&self) -> Result<Vec<String>> {
         let installed: BTreeSet<String> = self.complete_list()?.iter().map(|r| r.origin.to_string()).collect();
@@ -679,6 +697,7 @@ impl Store {
 const RECEIPT: &str = "receipt.json";
 const PREVIOUS: &str = "previous.json";
 const DISTRO: &str = "distro.json";
+const SYSTEM: &str = "system.json";
 /// Stands for this program where otherwise there are names of packages.
 const OURSELVES: &str = "pkg";
 

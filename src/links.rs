@@ -18,6 +18,8 @@ pub struct Links {
     pub clashes: BTreeSet<Clash>,
     /// Every library that gets loaded.
     pub loaded: BTreeSet<PathBuf>,
+    /// Libraries from outside of the store that the files ask for themselves.
+    pub outside: BTreeSet<PathBuf>,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,6 +42,7 @@ pub fn inspect(dir: &Path, store: &Path) -> Result<Links> {
     for file in &files {
         let libraries = loader.libraries(file);
         links.loaded.extend(libraries.iter().filter_map(|(_, path)| path.clone()));
+        links.outside.extend(loader.needed(file).into_iter().filter(|p| !p.starts_with(store)));
         for (name, path) in &libraries {
             // Plugins rely on the program that loads them to have loaded the rest of the package.
             if path.is_none() && !names.contains(name) {
@@ -97,7 +100,7 @@ impl Links {
 }
 
 /// `libfoo` for `libfoo.so.1.2`.
-fn stem(name: &str) -> &str {
+pub fn stem(name: &str) -> &str {
     name.split(".so").next().unwrap_or(name)
 }
 

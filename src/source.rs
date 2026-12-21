@@ -2,7 +2,9 @@
 //!
 //! What is missing only turns out when building fails. It then comes from the distribution if
 //! that has it, or else from another project of the same owner, which gets built first. Such a
-//! project becomes a package of its own, marked as automatic.
+//! project becomes a package of its own, marked as automatic. Once there are libraries of an
+//! owner in the store, other projects of that owner come first, so that their copies and those
+//! of the distribution do not get mixed.
 //!
 //! Every build gets a directory of its own and stays linked to the exact builds it was made
 //! with. This is why an update of a library never breaks what uses it: that keeps the old one
@@ -24,7 +26,7 @@ use crate::{
     forge::Client,
     git::{self, Checkout, Want},
     install::{self, Policy},
-    links,
+    links::{self, Links},
     lockfile::{self, Dependencies, Dependency},
     needs::{self, Kind, Need},
     platform::Platform,
@@ -128,7 +130,7 @@ impl<'a> Builder<'a> {
             jobs: 0,
             stack: Vec::new(),
             built: HashSet::new(),
-            families: BTreeSet::new(),
+            families: families(store)?,
             known_urls: HashMap::new(),
         })
     }
@@ -200,7 +202,7 @@ impl<'a> Builder<'a> {
 
         let mut before: Option<Vec<Use>> = None;
         let mut rebuilt = HashSet::new();
-        let (mut uses, binaries, shared, loaded) = loop {
+        let (mut uses, binaries, shared, links) = loop {
             let uses = self.closure(&search.packages)?;
             // What has been compiled so far may be for another version of a library.
             if before.is_some_and(|b| b != uses) {
@@ -263,7 +265,7 @@ impl<'a> Builder<'a> {
             self.store.place(files, &name, &build_id)?;
 
             let links = links::inspect(&prefix, self.store.root())?;
-            let Some(problem) = links.problem() else { break (uses, binaries, shared, links.loaded) };
+            let Some(problem) = links.problem() else { break (uses, binaries, shared, links) };
             self.store.discard(&name, &build_id);
             let through: Vec<_> = links.clashes.iter().flat_map(|c| &c.through).collect();
             let mut is_solved = false;
@@ -295,7 +297,7 @@ impl<'a> Builder<'a> {
         // Those that it was only given in case it needed them, and does not.
         let is_loaded = |origin: &Origin| {
             let used = uses.iter().find(|u| u.origin == *origin);
-            used.is_some_and(|u| loaded.iter().any(|p| p.starts_with(self.store.files_dir(&u.origin, &u.build))))
+            used.is_some_and(|u| links.loaded.iter().any(|p| p.starts_with(self.store.files_dir(&u.origin, &u.build))))
         };
         let unneeded: Vec<&Origin> = search.seeds.iter().filter(|s| !is_loaded(s)).collect();
         if !unneeded.is_empty() {
@@ -322,6 +324,7 @@ impl<'a> Builder<'a> {
             }
         };
 
+        let passed_over = copies(self.store, &url, &name, &links)?.into_iter().map(|(_, origin)| origin).collect();
         let previous = self.store.receipt(&name)?;
         let receipt = Receipt {
             origin: name.clone(),
@@ -340,6 +343,7 @@ impl<'a> Builder<'a> {
                 tag: checkout.tag,
                 choices,
                 dependencies,
+                passed_over,
             },
             build: build_id,
             uses,
@@ -372,7 +376,11 @@ impl<'a> Builder<'a> {
         if !files.is_dir() {
             return Ok(Some("its files are missing".into()));
         }
-        Ok(links::inspect(&files, self.store.root())?.problem())
+        let links = links::inspect(&files, self.store.root())?;
+        if let Some(problem) = links.problem() {
+            return Ok(Some(problem));
+        }
+        Ok(system_copy(self.store, receipt, &links)?.map(|copy| format!("it {copy}")))
     }
 
     /// Makes an installed build again, for example because a library has changed.
@@ -636,6 +644,8 @@ impl<'a> Builder<'a> {
             println!("{name} needs {need}, so {origin} gets built first");
             self.families.insert(parent(url).to_string());
             self.build_dependency(&origin, &clone_url, want, installed.as_ref())?;
+        } else {
+            println!("{name} needs {need}, so it uses {origin}, which pkg has built before");
         }
         self.families.insert(parent(url).to_string());
         if !is_used {
@@ -689,16 +699,7 @@ impl<'a> Builder<'a> {
             {
                 continue;
             }
-            let files = self.store.files_dir(origin, &receipt.build);
-            let dirs = ["lib/pkgconfig", "lib64/pkgconfig", "share/pkgconfig"].map(|d| files.join(d));
-            let entries = dirs.iter().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten();
-            let modules: Vec<String> = entries
-                .filter_map(|e| {
-                    let path = e.path();
-                    let module = path.file_stem()?.to_str()?;
-                    (path.extension()? == "pc" && !module.starts_with('-')).then(|| module.to_string())
-                })
-                .collect();
+            let modules = modules(&self.store.files_dir(origin, &receipt.build));
             let elsewhere = |module: &String| {
                 let status = self.user.command("pkg-config").args(["--exists", module]).status();
                 status.is_ok_and(|s| s.success())
@@ -770,6 +771,72 @@ fn is_new_enough(receipt: &Receipt, need: &Need) -> bool {
 fn parent(url: &str) -> &str {
     let url = url.trim_end_matches('/');
     url.rfind(['/', ':']).map_or("", |i| &url[..=i])
+}
+
+/// The owners, as the start of their URLs, of whom the store has libraries: anything that other
+/// packages use, or that has pkg-config files.
+fn families(store: &Store) -> Result<BTreeSet<String>> {
+    let receipts = store.list()?;
+    let is_used = |origin: &Origin| receipts.iter().any(|r| r.uses.iter().any(|u| u.origin.is_same(origin)));
+    let library = |r: &Receipt| match &r.source {
+        Source::Build { url, .. } => (is_used(&r.origin) || !modules(&store.files_dir(&r.origin, &r.build)).is_empty())
+            .then(|| parent(url).to_string()),
+        Source::Release { .. } => None,
+    };
+    Ok(receipts.iter().filter_map(library).collect())
+}
+
+/// The pkg-config modules among the files of a build.
+fn modules(files: &Path) -> Vec<String> {
+    let dirs = ["lib/pkgconfig", "lib64/pkgconfig", "share/pkgconfig"].map(|d| files.join(d));
+    let entries = dirs.iter().filter_map(|d| fs::read_dir(d).ok()).flatten().flatten();
+    entries
+        .filter_map(|e| {
+            let path = e.path();
+            let module = path.file_stem()?.to_str()?;
+            (path.extension()? == "pc" && !module.starts_with('-')).then(|| module.to_string())
+        })
+        .collect()
+}
+
+/// Says which library of the system a build asks for, if pkg has built that library for another
+/// package of the same owner, and the build has not had the chance to use that. Built again, it
+/// gets that one instead, and the two copies cannot end up in the same program.
+pub fn system_copy(store: &Store, receipt: &Receipt, links: &Links) -> Result<Option<String>> {
+    let Source::Build { url, passed_over, .. } = &receipt.source else { return Ok(None) };
+    let copies = copies(store, url, &receipt.origin, links)?;
+    let Some((library, origin)) = copies.into_iter().find(|(_, origin)| !passed_over.contains(origin)) else {
+        return Ok(None);
+    };
+    Ok(Some(format!("uses {library} from the system instead of pkg's build of {origin}")))
+}
+
+/// The libraries of the system that the files of `name` ask for, of which there is a build of
+/// another project of the same owner, with that build.
+fn copies(store: &Store, url: &str, name: &Origin, links: &Links) -> Result<Vec<(String, Origin)>> {
+    let mut found = Vec::new();
+    if links.outside.is_empty() {
+        return Ok(found);
+    }
+    let file_name = |path: &PathBuf| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let outside: Vec<String> = links.outside.iter().map(file_name).collect();
+    for other in store.list()? {
+        let Source::Build { url: other_url, .. } = &other.source else { continue };
+        if parent(other_url) != parent(url)
+            || other.origin.is_same(name)
+            || other.uses.iter().any(|u| u.origin.is_same(name))
+        {
+            continue;
+        }
+        let files = store.files_dir(&other.origin, &other.build);
+        let entries = ["lib", "lib64"].iter().filter_map(|d| fs::read_dir(files.join(d)).ok()).flatten().flatten();
+        let names: Vec<String> = entries.map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let ours: BTreeSet<&str> = names.iter().filter(|n| n.contains(".so")).map(|n| links::stem(n)).collect();
+        found.extend(
+            outside.iter().filter(|n| ours.contains(links::stem(n))).map(|n| (n.clone(), other.origin.clone())),
+        );
+    }
+    Ok(found)
 }
 
 fn read_dependencies(name: &Origin, source: &Path, recipe: &Recipe) -> Result<Option<Vec<Dependency>>> {

@@ -1931,6 +1931,39 @@ fn hyprland_family(w: &World) -> Option<Repo> {
 
 type Library = (&'static str, &'static str, &'static [&'static str], &'static [&'static str]);
 
+/// Installs a library the way a distribution would, into `lib` of `outside`, where the others
+/// find it with `PKG_CONFIG_PATH`.
+fn install_cmake_library_outside(w: &World, (name, version, public, private): Library) {
+    let outside = w.outside.path();
+    let repo = w.repo(&format!("distro/{name}-{version}"));
+    commit_cmake_library(&repo, name, version, public, private);
+    repo.git(&["checkout", "-q", &format!("v{version}")]);
+    let cmake = |args: &[&str]| {
+        let mut command = Command::new("cmake");
+        command.current_dir(&repo.dir).args(args).env("PKG_CONFIG_PATH", outside.join("lib/pkgconfig"));
+        let output = command.env("LDFLAGS", format!("-Wl,-rpath,{}", outside.join("lib").display())).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    let prefix = format!("-DCMAKE_INSTALL_PREFIX={}", outside.display());
+    cmake(&["-S", ".", "-B", "b", &prefix, "-DCMAKE_INSTALL_LIBDIR=lib"]);
+    cmake(&["--build", "b"]);
+    cmake(&["--install", "b"]);
+}
+
+/// A program that needs `utils`, like `hyprwm/hyprpicker`.
+fn picker(w: &World) -> Repo {
+    let app = w.repo("src/picker");
+    app.write("app.c", "#include <stdio.h>\nint utils(void);\nint main(void) { printf(\"%d\\n\", utils() + 1); }\n");
+    app.write(
+        "CMakeLists.txt",
+        "cmake_minimum_required(VERSION 3.19)\nproject(app C)\nfind_package(PkgConfig REQUIRED)\n\
+         pkg_check_modules(d REQUIRED IMPORTED_TARGET utils>=0.2.0)\nadd_executable(picker app.c)\n\
+         target_link_libraries(picker PRIVATE PkgConfig::d)\ninstall(TARGETS picker)\n",
+    );
+    app.commit();
+    app
+}
+
 const FAMILY: [Library; 7] = [
     ("utils", "0.14.5", &[], &[]),
     ("lang", "0.6.8", &["utils >= 0.7.1"], &[]),
@@ -1986,21 +2019,8 @@ fn libraries_of_the_system_and_ours_do_not_mix() {
         ("cursor", "0.1.11", &[], &["lang >= 0.4.2"]),
     ];
     let pc_path = outside.join("lib/pkgconfig");
-    let ldflags = format!("-Wl,-rpath,{}", outside.join("lib").display());
-    for (name, version, public, private) in older {
-        let repo = w.repo(&format!("distro/{name}"));
-        commit_cmake_library(&repo, name, version, public, private);
-        repo.git(&["checkout", "-q", &format!("v{version}")]);
-        let cmake = |args: &[&str]| {
-            let mut command = Command::new("cmake");
-            command.current_dir(&repo.dir).args(args).env("PKG_CONFIG_PATH", &pc_path).env("LDFLAGS", &ldflags);
-            let output = command.output().unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        };
-        let prefix = format!("-DCMAKE_INSTALL_PREFIX={}", outside.display());
-        cmake(&["-S", ".", "-B", "b", &prefix, "-DCMAKE_INSTALL_LIBDIR=lib"]);
-        cmake(&["--build", "b"]);
-        cmake(&["--install", "b"]);
+    for library in older {
+        install_cmake_library_outside(&w, library);
     }
     // Found after those of the store, as if they were in /usr/lib.
     let env = [("PKG_CONFIG_PATH", pc_path.to_str().unwrap()), ("LDFLAGS", "")];
@@ -2069,4 +2089,176 @@ fn lua_by_another_name() {
     assert!(exists());
     fs::write(system.join("lua.pc"), "Name: lua\nDescription: x\nVersion: 5.6.0\nLibs:\nCflags:\n").unwrap();
     assert!(!exists());
+}
+
+#[test]
+fn libraries_of_ours_come_before_those_of_the_distribution() {
+    let w = World::new();
+    if Command::new("cmake").arg("--version").output().is_err() {
+        eprintln!("skipped: cmake is not installed");
+        return;
+    }
+    // A distribution with an older version, which is new enough for the program. Its files are
+    // there, but pkg-config only finds them once it is installed.
+    let outside = w.outside.path();
+    install_cmake_library_outside(&w, ("utils", "0.7.1", &[], &[]));
+    let pc_path = outside.join("lib/pkgconfig");
+    fs::rename(pc_path.join("utils.pc"), outside.join("utils.pc")).unwrap();
+    let tools = outside.join("bin");
+    fs::create_dir_all(&tools).unwrap();
+    for (name, text) in [
+        ("sudo", "exec \"$@\"\n"),
+        // Fedora's pkg-config asks it what this system is.
+        (
+            "rpm",
+            "case \"$*\" in\n\
+             '-q --whatprovides utils-devel') test -e \"$here/../lib/pkgconfig/utils.pc\" ;;\n\
+             *) exec /usr/bin/rpm \"$@\" ;;\nesac\n",
+        ),
+        (
+            "dnf",
+            "case \"$*\" in\n\
+             *'pkgconfig(utils) >= 0.2.0') echo '@utils-devel@' ;;\n\
+             'install '*' utils-devel') mv \"$here/../utils.pc\" \"$here/../lib/pkgconfig/\" ;;\n\
+             repoquery*|-q*) ;;\n\
+             *) echo \"unexpected: $*\"; exit 1 ;;\nesac\n",
+        ),
+    ] {
+        fs::write(tools.join(name), format!("#!/bin/sh\nhere=$(dirname \"$0\")\n{text}")).unwrap();
+        fs::set_permissions(tools.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let env = [("PKG_CONFIG_PATH", pc_path.to_str().unwrap()), ("LDFLAGS", "")];
+    let pkg = |args: &[&str]| {
+        let (success, text) = w.pkg_with(args, &env);
+        assert!(success, "pkg {args:?} failed: {text}");
+        text
+    };
+    // Ours, as it would be after building something else of the same owner.
+    let utils = w.repo("src/utils");
+    commit_cmake_library(&utils, "utils", "0.14.5", &[], &[]);
+    pkg(&["install", utils.path()]);
+
+    let app = picker(&w);
+    let text = pkg(&["install", app.path(), "--deps=auto"]);
+    assert!(text.contains("src/utils, which pkg has built before") && !text.contains("utils-devel"), "{text}");
+    assert!(!pc_path.join("utils.pc").exists());
+    assert_eq!(w.run("picker"), "2");
+    assert!(pkg(&["info", "--json", "picker"]).contains("src/utils"));
+}
+
+#[test]
+fn programs_move_to_our_copy_of_a_library() {
+    let w = World::new();
+    if Command::new("cmake").arg("--version").output().is_err() {
+        eprintln!("skipped: cmake is not installed");
+        return;
+    }
+    let pc_path = w.outside.path().join("lib/pkgconfig");
+    install_cmake_library_outside(&w, ("utils", "0.7.1", &[], &[]));
+    let env = [("PKG_CONFIG_PATH", pc_path.to_str().unwrap()), ("LDFLAGS", "")];
+    let pkg = |args: &[&str]| {
+        let (success, text) = w.pkg_with(args, &env);
+        assert!(success, "pkg {args:?} failed: {text}");
+        text
+    };
+    // Built when there was only the system's.
+    let app = picker(&w);
+    pkg(&["install", app.path()]);
+    assert!(!pkg(&["info", "--json", "picker"]).contains("src/utils"));
+    assert!(!pkg(&["check"]).contains("works, but"));
+
+    // Then pkg builds its own, for something else.
+    let utils = w.repo("src/utils");
+    commit_cmake_library(&utils, "utils", "0.14.5", &[], &[]);
+    pkg(&["install", utils.path()]);
+    let text = pkg(&["check"]);
+    assert!(text.contains("picker: works, but uses libutils.so"), "{text}");
+    assert!(text.contains("from the system instead of pkg's build of"), "{text}");
+    let text = pkg(&["update"]);
+    assert!(text.contains("rebuilding, because it uses libutils.so"), "{text}");
+    assert_eq!(w.run("picker"), "2");
+    assert!(pkg(&["info", "--json", "picker"]).contains("src/utils"));
+    assert!(!pkg(&["check"]).contains("works, but"));
+    assert!(!pkg(&["update"]).contains("rebuilding"));
+}
+
+#[test]
+fn what_an_update_of_the_system_breaks_comes_up() {
+    let w = World::new();
+    if Command::new("cmake").arg("--version").output().is_err() {
+        eprintln!("skipped: cmake is not installed");
+        return;
+    }
+    let lib = w.outside.path().join("lib");
+    install_cmake_library_outside(&w, ("utils", "0.7.1", &[], &[]));
+    let env = [("PKG_CONFIG_PATH", lib.join("pkgconfig")), ("LDFLAGS", "".into())];
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.to_str().unwrap())).collect();
+    let pkg = |args: &[&str]| {
+        let (success, text) = w.pkg_with(args, &env);
+        assert!(success, "pkg {args:?} failed: {text}");
+        text
+    };
+    let app = picker(&w);
+    assert!(!pkg(&["install", app.path()]).contains("no longer work"));
+    assert!(!pkg(&["list"]).contains("no longer work"));
+
+    // The distribution moves to a version with a new soname, and the old one goes away.
+    for entry in fs::read_dir(&lib).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().unwrap().to_str().unwrap().starts_with("libutils.so") {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    install_cmake_library_outside(&w, ("utils", "0.8.0", &[], &[]));
+    for _ in 0..2 {
+        let text = pkg(&["list"]);
+        assert!(text.contains("these packages no longer work, probably because the system has changed"), "{text}");
+        assert!(text.contains("picker: it needs the library libutils.so.7, which is not installed"), "{text}");
+        assert!(text.contains("to build them again, run: pkg update"), "{text}");
+    }
+    let text = pkg(&["update"]);
+    assert!(text.contains("rebuilding, because it needs the library libutils.so.7") && !text.contains("no longer"));
+    assert_eq!(w.run("picker"), "2");
+    assert!(!pkg(&["list"]).contains("no longer work"));
+    assert!(w.store().join("system.json").exists());
+}
+
+#[test]
+fn a_program_that_insists_on_the_system_copy_is_left_alone() {
+    let w = World::new();
+    if Command::new("cmake").arg("--version").output().is_err() {
+        eprintln!("skipped: cmake is not installed");
+        return;
+    }
+    let lib = w.outside.path().join("lib");
+    install_cmake_library_outside(&w, ("utils", "0.7.1", &[], &[]));
+    let env = [("PKG_CONFIG_PATH", lib.join("pkgconfig")), ("LDFLAGS", "".into())];
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.to_str().unwrap())).collect();
+    let pkg = |args: &[&str]| {
+        let (success, text) = w.pkg_with(args, &env);
+        assert!(success, "pkg {args:?} failed: {text}");
+        text
+    };
+    let utils = w.repo("src/utils");
+    commit_cmake_library(&utils, "utils", "0.14.5", &[], &[]);
+    pkg(&["install", utils.path()]);
+    // It names the file, so building it again would not change anything.
+    let app = w.repo("src/stubborn");
+    app.write("app.c", "#include <stdio.h>\nint utils(void);\nint main(void) { printf(\"%d\\n\", utils() + 1); }\n");
+    app.write(
+        "CMakeLists.txt",
+        &format!(
+            "cmake_minimum_required(VERSION 3.19)\nproject(app C)\nadd_executable(stubborn app.c)\n\
+             target_link_libraries(stubborn PRIVATE {}/libutils.so)\ninstall(TARGETS stubborn)\n",
+            lib.display()
+        ),
+    );
+    app.commit();
+    pkg(&["install", app.path()]);
+    assert_eq!(w.run("stubborn"), "2");
+    let info: Value = serde_json::from_str(&pkg(&["info", "--json", "stubborn"])).unwrap();
+    assert_eq!(info[0]["uses"], json!([]), "{info}");
+    assert!(info[0]["source"]["passed_over"].to_string().contains("src/utils"), "{info}");
+    assert!(!pkg(&["check"]).contains("works, but"));
+    assert!(!pkg(&["update"]).contains("rebuilding"));
 }
